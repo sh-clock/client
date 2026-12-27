@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#111318">
+  <title>clock — E2EE sync</title>
+  <link rel="stylesheet" href="style.css">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ccircle cx='50' cy='50' r='44' fill='none' stroke='%23a8c7fa' stroke-width='8'/%3E%3Cpath d='M50 28v24l16 10' fill='none' stroke='%23a8c7fa' stroke-width='8' stroke-linecap='round'/%3E%3C/svg%3E">
+</head>
+<body>
+  <!-- ============ GATE (password IS the protocol key) ============ -->
+  <section id="gate" class="screen">
+    <header class="top">
+      <div class="brand"><span class="brand-dot"></span>clock</div>
+      <div class="conn-pill" id="gate-conn" hidden>offline</div>
+    </header>
+
+    <div class="gate-card surface">
+      <h1>Unlock</h1>
+      <p class="muted" id="gate-sub">
+        The password <em>is</em> the key. AES1 is derived from it in your
+        browser; nothing is ever sent to the server.
+      </p>
+
+      <label class="field">
+        <span>Server</span>
+        <input id="server-url" type="url" inputmode="url" autocomplete="off"
+               spellcheck="false" placeholder="https://your-clock-worker.example.workers.dev">
+        <small class="muted">Worker base URL — not a secret (§4 bearer is what authenticates).</small>
+      </label>
+
+      <label class="field">
+        <span>Password</span>
+        <input id="password" type="password" autocomplete="off" minlength="40"
+               placeholder="≥ 40 characters">
+        <small class="muted" id="pw-count">0 chars — need ≥ 40</small>
+      </label>
+
+      <label class="field row">
+        <input type="checkbox" id="remember-url">
+        <span>Remember server URL on this device</span>
+      </label>
+
+      <button id="unlock-btn" class="btn filled" disabled>Unlock</button>
+      <div id="gate-error" class="error" hidden></div>
+      <p class="muted tiny">
+        Test gate for the public demo (README):
+        <code class="testpw" id="test-pw">TEST-PASSWORD-clock-v5-client-0123456789-abcdefghij</code>
+      </p>
+    </div>
+
+    <footer class="foot muted tiny">
+      <div>proto v5.0 · read-only web client</div>
+      <div id="gate-net"></div>
+    </footer>
+  </section>
+
+  <!-- ============ APP ============ -->
+  <section id="app" class="screen" hidden>
+    <header class="top">
+      <div class="brand"><span class="brand-dot"></span>clock</div>
+      <div class="conn-pill" id="conn">…</div>
+      <button id="lock-btn" class="btn text" title="Lock now">lock</button>
+    </header>
+
+    <nav class="tabs" id="tabs" role="tablist">
+      <button class="tab active" data-tab="alarms" role="tab">Alarms</button>
+      <button class="tab" data-tab="calendar" role="tab">Calendar</button>
+      <button class="tab" data-tab="todos" role="tab">Todos</button>
+      <button class="tab" data-tab="events" role="tab">Events</button>
+      <button class="tab" data-tab="raw" role="tab">Raw</button>
+    </nav>
+
+    <main id="views">
+      <div class="view active" id="view-alarms" role="tabpanel">
+        <div class="view-head">
+          <h2>Alarms <span class="count" id="count-alarms"></span></h2>
+          <button class="btn text" id="reload-btn">reload</button>
+        </div>
+        <p class="muted small">§11 rows · weekly/once, 05:00 floor (client-enforced).</p>
+        <div id="alarms-list" class="list"></div>
+      </div>
+
+      <div class="view" id="view-calendar" role="tabpanel">
+        <div class="view-head">
+          <h2>Calendar <span class="count" id="count-calendar"></span></h2>
+        </div>
+        <p class="muted small">§12 rows · today + next 7 days of bucket events.</p>
+        <div id="calendar-list" class="list"></div>
+      </div>
+
+      <div class="view" id="view-todos" role="tabpanel">
+        <div class="view-head">
+          <h2>Todos <span class="count" id="count-todos"></span></h2>
+        </div>
+        <p class="muted small">§13 rows · open + done within 7 days (client working set).</p>
+        <div id="todos-list" class="list"></div>
+      </div>
+
+      <div class="view" id="view-events" role="tabpanel">
+        <div class="view-head">
+          <h2>Event log <span class="count" id="count-events"></span></h2>
+        </div>
+        <p class="muted small">§10 WS radar · ring / silenced / snoozed / exit_proof + status.</p>
+        <div id="events-list" class="list"></div>
+      </div>
+
+      <div class="view" id="view-raw" role="tabpanel">
+        <div class="view-head">
+          <h2>Raw rows</h2>
+          <button class="btn text" id="raw-copy">copy</button>
+        </div>
+        <p class="muted small">Decrypted envelopes — read-only (writes come later).</p>
+        <pre id="raw-json" class="raw"></pre>
+      </div>
+    </main>
+
+    <div id="app-error" class="error" hidden></div>
+    <footer class="foot muted tiny">
+      <div id="ep-line">ep —</div>
+      <div id="ws-line">ws —</div>
+    </footer>
+  </section>
+
+  <!-- vendored: argon2id (hash-wasm, MIT — WASM inlined in the JS) -->
+  <script src="vendor/argon2.umd.min.js"></script>
+  <!-- shared crypto (same module the Node tests run) -->
+  <script src="lib/crypto.js"></script>
+  <!-- app -->
+  <script src="app.js"></script>
+</body>
+</html>
