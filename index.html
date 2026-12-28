@@ -10,7 +10,7 @@
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ccircle cx='50' cy='50' r='44' fill='none' stroke='%23a8c7fa' stroke-width='8'/%3E%3Cpath d='M50 28v24l16 10' fill='none' stroke='%23a8c7fa' stroke-width='8' stroke-linecap='round'/%3E%3C/svg%3E">
 </head>
 <body>
-  <!-- ============ GATE (password IS the protocol key) ============ -->
+  <!-- ============ GATE (invite + password ARE the protocol keys, §8.6) ============ -->
   <section id="gate" class="screen">
     <header class="top">
       <div class="brand"><span class="brand-dot"></span>clock</div>
@@ -20,8 +20,10 @@
     <div class="gate-card surface">
       <h1>Unlock</h1>
       <p class="muted" id="gate-sub">
-        The password <em>is</em> the key. AES1 is derived from it in your
-        browser; nothing is ever sent to the server.
+        Credentials arrive out of channel via an <em>invite</em> (§8.6): paste
+        it or load the <code>.json</code> file from the CLI / clock pairing
+        screen. Keys are derived in your browser; nothing is ever sent to the
+        server except the bearer.
       </p>
 
       <label class="field">
@@ -32,9 +34,19 @@
       </label>
 
       <label class="field">
+        <span>Invite</span>
+        <textarea id="invite-json" rows="4" spellcheck="false" autocomplete="off"
+                  placeholder='{"v":1,"ep":1,"kdf":"argon2id","kdf_params":{…},"salt":"…","wrapped":"…","auth_ui":"…"}'></textarea>
+        <div class="row-spread">
+          <input type="file" id="invite-file" accept=".json,application/json">
+          <small class="muted" id="invite-hint">paste or load the invite JSON</small>
+        </div>
+      </label>
+
+      <label class="field">
         <span>Password</span>
         <input id="password" type="password" autocomplete="off" minlength="40"
-               placeholder="≥ 40 characters">
+               placeholder="≥ 40 characters (not needed for passwordless invites)">
         <small class="muted" id="pw-count">0 chars — need ≥ 40</small>
       </label>
 
@@ -52,7 +64,7 @@
     </div>
 
     <footer class="foot muted tiny">
-      <div>proto v5.0 · read-only web client</div>
+      <div>proto v5.1 · web client</div>
       <div id="gate-net"></div>
     </footer>
   </section>
@@ -77,9 +89,51 @@
       <div class="view active" id="view-alarms" role="tabpanel">
         <div class="view-head">
           <h2>Alarms <span class="count" id="count-alarms"></span></h2>
-          <button class="btn text" id="reload-btn">reload</button>
+          <span>
+            <button class="btn text" id="reload-btn">reload</button>
+            <button class="btn text" id="alarm-new-btn">＋ new</button>
+          </span>
         </div>
-        <p class="muted small">§11 rows · weekly/once, 05:00 floor (client-enforced).</p>
+        <p class="muted small">§11 rows · weekly/once, 05:00 floor, cap 12 (oldest disabled evicted).</p>
+
+        <div id="alarm-editor" class="editor surface" hidden>
+          <div class="editor-grid">
+            <label class="field"><span>Kind</span>
+              <select id="al-kind"><option value="weekly">weekly</option><option value="once">once</option></select>
+            </label>
+            <label class="field"><span>Time</span>
+              <span class="row">
+                <input id="al-hh" type="number" min="5" max="23" step="1" placeholder="hh (≥5)"> :
+                <input id="al-mm" type="number" min="0" max="59" step="1" placeholder="mm">
+              </span>
+            </label>
+            <label class="field" id="al-days-field"><span>Days</span>
+              <span class="row days-edit" id="al-days">
+                <label><input type="checkbox" data-bit="0">M</label>
+                <label><input type="checkbox" data-bit="1">T</label>
+                <label><input type="checkbox" data-bit="2">W</label>
+                <label><input type="checkbox" data-bit="3">T</label>
+                <label><input type="checkbox" data-bit="4">F</label>
+                <label><input type="checkbox" data-bit="5">S</label>
+                <label><input type="checkbox" data-bit="6">S</label>
+              </span>
+            </label>
+            <label class="field" id="al-date-field" hidden><span>Date</span>
+              <input id="al-date" type="date">
+            </label>
+            <label class="field"><span>Label</span>
+              <input id="al-label" type="text" maxlength="200" placeholder="6:45 gym">
+            </label>
+            <label class="field row"><input type="checkbox" id="al-enabled" checked><span>enabled</span></label>
+            <label class="field row"><input type="checkbox" id="al-require-exit"><span>require exit proof (§10)</span></label>
+          </div>
+          <div class="row-spread">
+            <button class="btn filled" id="al-save">save</button>
+            <button class="btn text" id="al-cancel">cancel</button>
+          </div>
+          <div id="al-editor-error" class="error" hidden></div>
+        </div>
+
         <div id="alarms-list" class="list"></div>
       </div>
 
@@ -87,7 +141,8 @@
         <div class="view-head">
           <h2>Calendar <span class="count" id="count-calendar"></span></h2>
         </div>
-        <p class="muted small">§12 rows · today + next 7 days of bucket events.</p>
+        <p class="muted small">§12 rows · today + next 7 days of bucket events. Read-only here: the web
+          client owns no entry prefix — <code>d:</code> is DAVx5, <code>t:</code> is trudido.</p>
         <div id="calendar-list" class="list"></div>
       </div>
 
@@ -95,7 +150,18 @@
         <div class="view-head">
           <h2>Todos <span class="count" id="count-todos"></span></h2>
         </div>
-        <p class="muted small">§13 rows · open + done within 7 days (client working set).</p>
+        <p class="muted small">§13 rows · open + done within 7 days (working set; older done rolls off).</p>
+        <div class="editor surface" id="todo-add">
+          <div class="row-spread">
+            <input id="todo-text" type="text" maxlength="500" placeholder="new todo…">
+            <select id="todo-pri" title="priority (0 = highest)">
+              <option value="0">P0</option><option value="1" selected>P1</option>
+              <option value="2">P2</option><option value="3">P3</option>
+            </select>
+            <button class="btn filled" id="todo-add-btn">add</button>
+          </div>
+          <div id="todo-error" class="error" hidden></div>
+        </div>
         <div id="todos-list" class="list"></div>
       </div>
 
@@ -104,6 +170,7 @@
           <h2>Event log <span class="count" id="count-events"></span></h2>
         </div>
         <p class="muted small">§10 WS radar · ring / silenced / snoozed / exit_proof + status.</p>
+        <div id="ring-banner" hidden></div>
         <div id="events-list" class="list"></div>
       </div>
 
@@ -112,7 +179,7 @@
           <h2>Raw rows</h2>
           <button class="btn text" id="raw-copy">copy</button>
         </div>
-        <p class="muted small">Decrypted envelopes — read-only (writes come later).</p>
+        <p class="muted small">Decrypted envelopes (§6) — what the server stores is the ct column only.</p>
         <pre id="raw-json" class="raw"></pre>
       </div>
     </main>
@@ -120,7 +187,12 @@
     <div id="app-error" class="error" hidden></div>
     <footer class="foot muted tiny">
       <div id="ep-line">ep —</div>
-      <div id="ws-line">ws —</div>
+      <div class="row-spread foot-wide">
+        <label class="row tiny">home TZ
+          <input id="tz-input" type="text" size="16" spellcheck="false" title="Home timezone for §10 exit proofs (default from this browser)">
+        </label>
+        <span id="ws-line">ws —</span>
+      </div>
     </footer>
   </section>
 
@@ -128,6 +200,7 @@
   <script src="vendor/argon2.umd.min.js"></script>
   <!-- shared crypto (same module the Node tests run) -->
   <script src="lib/crypto.js"></script>
+  <script src="lib/sync.js"></script>
   <!-- app -->
   <script src="app.js"></script>
 </body>

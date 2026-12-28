@@ -1,0 +1,18 @@
+# clock-v5 web client — CI: run the test suites on every push/PR.
+# No deploy step (static hosting is manual; see README).
+# SPDX-License-Identifier: GPL-3.0
+name: test
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm test

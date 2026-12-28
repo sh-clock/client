@@ -2,7 +2,7 @@
   "name": "sh-clock-client",
   "version": "0.1.0",
   "private": true,
-  "description": "clock-v5 E2EE web client (phone-class UI), read-only milestone",
+  "description": "clock-v5.1 E2EE web client (phone-class UI): invite unlock, read + write sync, WS radar",
   "license": "GPL-3.0",
   "scripts": {
     "test": "node test/run.js && node test/integration.js"

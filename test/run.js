@@ -19,6 +19,12 @@
  *  7. WS frame build/parse roundtrip + replay-window math (|now-ts| > 120s)
  *  8. occ derivation (HMAC fold with date)
  *  9. backoff/ping jitter bounds
+ * 10. v5.1 wave 2 (lib/sync.js): §8.6 invite parse + unlock (password,
+ *     passwordless, wrong password, tampered auth_ui, stale-ep check, C5
+ *     zero-fill), §11-§13 caps (12 alarms + oldest-disabled eviction, 05:00
+ *     floor, 16 events/day drop-own-lowest-priority, 64 todos + 7-day
+ *     working set), home-TZ occurrence helpers, §10 exit_proof frame, §5
+ *     Retry-After parsing + 429 backoff on GETs
  *
  * The argon2id cross-reference vectors were produced with:
  *   python3 -c "from argon2.low_level import hash_secret_raw, Type; ..."
@@ -63,10 +69,15 @@ async function testHKDFDomains() {
     eqHex(out, new Uint8Array(ref), 'HKDF(' + domain + ') matches node:crypto hkdfSync with salt="" info="clock-v5/' + domain + '"');
     eqStr(out.length, 32, 'HKDF(' + domain + ') length is 32 bytes');
   }
-  // four domains must differ from each other (no cross-domain collision)
+  // the three client-derived subkeys must differ from each other, and C5 holds:
+  // deriveSubkeys never derives AUTH_CLOCK (§3 ledger reserves it for the clock)
   const subs = await C.deriveSubkeys(aes1);
-  const uniq = new Set([C.enc.hex(subs.K_data), C.enc.hex(subs.K_c2u), C.enc.hex(subs.AUTH_UI), C.enc.hex(subs.AUTH_CLOCK)]);
-  eqStr(uniq.size, 4, 'the four subkeys are pairwise distinct');
+  const uniq = new Set([C.enc.hex(subs.K_data), C.enc.hex(subs.K_c2u), C.enc.hex(subs.AUTH_UI)]);
+  eqStr(uniq.size, 3, 'the three phone-class subkeys are pairwise distinct');
+  eqStr('AUTH_CLOCK' in subs, false, 'C5: deriveSubkeys does NOT derive AUTH_CLOCK (clock-only key)');
+  const authClockRaw = await C.hkdf(aes1, C.DOMAIN('AUTH_CLOCK'));
+  eqStr(C.enc.hex(authClockRaw) === C.enc.hex(subs.AUTH_UI), false,
+    'raw HKDF of the AUTH_CLOCK domain differs from AUTH_UI (domain separation intact)');
 }
 
 async function testRowAad() {
@@ -179,7 +190,7 @@ async function testUnlockFixture() {
   eqHex(s1.K_data, s2.K_data, 'K_data deterministic');
   eqHex(s1.K_c2u, s2.K_c2u, 'K_c2u deterministic');
   eqHex(s1.AUTH_UI, s2.AUTH_UI, 'AUTH_UI deterministic');
-  eqHex(s1.AUTH_CLOCK, s2.AUTH_CLOCK, 'AUTH_CLOCK deterministic');
+  eqStr('AUTH_CLOCK' in s1, false, 'C5: no AUTH_CLOCK in derived subkeys');
   eqStr(C.enc.hex(s1.AUTH_UI).length, 64, 'AUTH_UI as hex64 (bearer form)');
 
   // 60-char min password enforced client-side
@@ -356,14 +367,274 @@ async function testJitter() {
 }
 
 async function testBearerHex() {
-  console.log('T10 AUTH_UI/AUTH_CLOCK bearer form (§4: 32 bytes as 64 lowercase hex)');
-  const { AUTH_UI, AUTH_CLOCK } = await C.deriveSubkeys(nodeCrypto.randomBytes(32));
+  console.log('T10 AUTH_UI bearer form (§4: 32 bytes as 64 lowercase hex)');
+  const { AUTH_UI } = await C.deriveSubkeys(nodeCrypto.randomBytes(32));
   const hexUi = C.enc.hex(AUTH_UI);
   eqStr(hexUi.length, 64, 'AUTH_UI hex length 64');
   ok(/^[0-9a-f]{64}$/.test(hexUi), 'AUTH_UI hex is lowercase hex');
-  ok(/^[0-9a-f]{64}$/.test(C.enc.hex(AUTH_CLOCK)), 'AUTH_CLOCK hex is lowercase hex');
-  // distinctness
-  ok(hexUi !== C.enc.hex(AUTH_CLOCK), 'AUTH_UI != AUTH_CLOCK');
+  // distinctness vs the clock-only domain (raw HKDF — C5: never in deriveSubkeys)
+  const aes1 = nodeCrypto.randomBytes(32);
+  const subs = await C.deriveSubkeys(aes1);
+  const authClockRaw = await C.hkdf(aes1, C.DOMAIN('AUTH_CLOCK'));
+  ok(C.enc.hex(subs.AUTH_UI) !== C.enc.hex(authClockRaw), 'AUTH_UI != AUTH_CLOCK-domain key (same AES1)');
+}
+
+// ======================= v5.1 wave-2 additions =======================
+
+const S = require(path.join(__dirname, '..', 'lib', 'sync.js'));
+
+async function testInviteParse() {
+  console.log('T11 §8.6 invite parse/validate');
+  const good = {
+    v: 1, ep: 1, kdf: 'argon2id', kdf_params: { m_kib: 65536, t: 3, p: 1 },
+    salt: '9c2c19b40a5b76d1f9a8e6a3cbf10d4e',
+    wrapped: C.b64encode(nodeCrypto.randomBytes(60)),
+    auth_ui: 'ab'.repeat(32),
+  };
+  const inv = S.parseInvite(JSON.stringify(good));
+  eqStr(inv.v, 1, 'password invite: v=1');
+  eqStr(inv.passwordless, false, 'password invite: not passwordless');
+  eqStr(inv.ep, 1, 'password invite: ep carried');
+  eqStr(inv.auth_ui, good.auth_ui, 'password invite: auth_ui carried');
+  eqStr(inv.salt, good.salt, 'password invite: salt carried');
+
+  const pwless = { v: 1, ep: 2, aes1: C.b64encode(nodeCrypto.randomBytes(32)), auth_ui: 'cd'.repeat(32) };
+  const inv2 = S.parseInvite(pwless);
+  eqStr(inv2.passwordless, true, 'passwordless invite detected');
+  eqStr(inv2.ep, 2, 'passwordless invite: ep carried');
+  eqStr('kdf' in inv2, false, 'passwordless invite: no kdf fields');
+
+  const badCases = [
+    [{ v: 2, ep: 1, auth_ui: 'ab'.repeat(32) }, 'unsupported version'],
+    [{ v: 1, ep: 0, auth_ui: 'ab'.repeat(32) }, 'ep=0 invalid (§9a R4)'],
+    [{ v: 1, ep: 1, auth_ui: 'xyz' }, 'auth_ui not hex64'],
+    [{ v: 1, ep: 1, auth_ui: 'ab'.repeat(32), aes1: C.b64encode(nodeCrypto.randomBytes(31)) }, 'aes1 not 32B'],
+    [{ v: 1, ep: 1, auth_ui: 'ab'.repeat(32), aes1: C.b64encode(nodeCrypto.randomBytes(32)), kdf: 'argon2id' }, 'passwordless with kdf rejected'],
+    [{ v: 1, ep: 1, kdf: 'argon2id', kdf_params: { m_kib: 65536, t: 3, p: 1 }, salt: '9c2c', wrapped: C.b64encode(nodeCrypto.randomBytes(60)), auth_ui: 'ab'.repeat(32) }, 'salt not hex32'],
+    [{ v: 1, ep: 1, kdf: 'argon2id', kdf_params: { m_kib: 65536, t: 3, p: 1 }, salt: '9c2c19b40a5b76d1f9a8e6a3cbf10d4e', wrapped: C.b64encode(nodeCrypto.randomBytes(59)), auth_ui: 'ab'.repeat(32) }, 'wrapped not 60B'],
+    [{ v: 1, ep: 1, kdf: 'pbkdf2', kdf_params: { iters: 600000 }, salt: '9c2c19b40a5b76d1f9a8e6a3cbf10d4e', wrapped: C.b64encode(nodeCrypto.randomBytes(60)), auth_ui: 'ab'.repeat(32) }, 'pbkdf2 invite rejected (legacy, §2)'],
+  ];
+  for (const [body, label] of badCases) {
+    let threw = false;
+    try { S.parseInvite(body); } catch (e) { threw = e.code === 'bad_invite'; }
+    ok(threw, 'bad invite rejected: ' + label);
+  }
+  let threwJson = false;
+  try { S.parseInvite('not json'); } catch (e) { threwJson = e.code === 'bad_invite'; }
+  ok(threwJson, 'non-JSON invite rejected');
+}
+
+async function testInviteUnlock() {
+  console.log('T12 §8.6 unlockWithInvite (password / passwordless / wrong password)');
+  const password = 'TEST-PASSWORD-clock-v5-client-0123456789-abcdefghij';
+  const salt = nodeCrypto.randomBytes(16);
+  const aes1 = nodeCrypto.randomBytes(32);
+  const nonce = nodeCrypto.randomBytes(12);
+  const kek = await C.deriveKekFromPassword(password, salt);
+  const wrapped = C.concat(nonce, await C.gcmEncrypt(kek, nonce, aes1, C.enc.ascii('boot')));
+  const subs = await C.deriveSubkeys(aes1);
+
+  const invite = S.parseInvite({
+    v: 1, ep: 1, kdf: 'argon2id', kdf_params: { m_kib: 65536, t: 3, p: 1 },
+    salt: C.enc.hex(salt), wrapped: C.b64encode(wrapped), auth_ui: C.enc.hex(subs.AUTH_UI),
+  });
+  const keys = await S.unlockWithInvite(invite, password);
+  eqStr(C.enc.hex(keys.aes1), C.enc.hex(aes1), 'password path: AES1 unwrapped from invite wrap');
+  eqStr(keys.AUTH_UI, invite.auth_ui, 'password path: derived AUTH_UI matches invite');
+  eqStr(C.enc.hex(keys.K_data), C.enc.hex(subs.K_data), 'password path: K_data matches');
+  eqStr('AUTH_CLOCK' in keys, false, 'C5: unlock result carries no AUTH_CLOCK');
+  eqStr(keys.ep, 1, 'password path: invite ep carried onto keys');
+
+  // wrong password -> unwrap fails (bad GCM tag)
+  let threw = false, code = '';
+  try { await S.unlockWithInvite(invite, 'WRONG-PASSWORD-' + 'y'.repeat(40)); }
+  catch (e) { threw = true; code = e.code; }
+  ok(threw && code === 'bad_password', 'wrong password rejected (unwrap failure)');
+
+  // valid wrap but invite auth_ui tampered -> derived AUTH_UI mismatch
+  const tampered = S.parseInvite({ ...invite, auth_ui: 'ff'.repeat(32) });
+  let threw2 = false, code2 = '';
+  try { await S.unlockWithInvite(tampered, password); }
+  catch (e) { threw2 = true; code2 = e.code; }
+  ok(threw2 && code2 === 'auth_mismatch', 'tampered invite auth_ui rejected (derived != invite)');
+
+  // short password rejected client-side
+  let threw3 = false;
+  try { await S.unlockWithInvite(invite, 'short'); } catch (e) { threw3 = e.code === 'bad_password'; }
+  ok(threw3, 'short password rejected (>= 40, §2)');
+
+  // passwordless: AES1 direct, no password needed
+  const pwless = S.parseInvite({ v: 1, ep: 3, aes1: C.b64encode(aes1), auth_ui: C.enc.hex(subs.AUTH_UI) });
+  const k2 = await S.unlockWithInvite(pwless, null);
+  eqStr(k2.AUTH_UI, pwless.auth_ui, 'passwordless path: AUTH_UI derived from direct AES1');
+  eqStr(k2.ep, 3, 'passwordless path: ep carried');
+  const pwlessBad = S.parseInvite({ ...pwless, auth_ui: 'ee'.repeat(32) });
+  let threw4 = false, code4 = '';
+  try { await S.unlockWithInvite(pwlessBad, null); }
+  catch (e) { threw4 = true; code4 = e.code; }
+  ok(threw4 && code4 === 'auth_mismatch', 'passwordless: tampered auth_ui rejected');
+
+  // invite epoch check (§8.6): mismatch = stale invite
+  eqStr(S.checkInviteEpoch(invite, 1), null, 'checkInviteEpoch: matching ep is fresh');
+  ok(/stale invite/.test(S.checkInviteEpoch(invite, 2)), 'checkInviteEpoch: ep moved -> stale invite message');
+
+  // zeroKeys zero-fills everything (C5)
+  const k3 = await S.unlockWithInvite(invite, password);
+  S.zeroKeys(k3);
+  const allZero = (u8) => u8 && u8.length === 32 && u8.every((b) => b === 0);
+  ok(allZero(k3.aes1) && allZero(k3.K_data) && allZero(k3.K_c2u) && allZero(k3.kek),
+    'zeroKeys: kek/aes1/K_data/K_c2u all zero-filled');
+  eqStr(k3.AUTH_UI, null, 'zeroKeys: AUTH_UI reference dropped');
+}
+
+async function testCaps() {
+  console.log('T13 §11-§13 client caps');
+  // --- §11 05:00 floor ---
+  const mk = (over) => Object.assign({ kind: 'weekly', days: 0b0101010, hh: 7, mm: 30, label: 'x', enabled: true, require_exit: false }, over);
+  eqStr(S.validateAlarm(mk({})), null, 'valid weekly alarm passes');
+  eqStr(S.validateAlarm(mk({ hh: 5 })), null, 'hh=5 is the floor boundary: allowed');
+  ok(/05:00 floor/.test(S.validateAlarm(mk({ hh: 4 }))), 'hh=4 rejected by the 05:00 floor');
+  ok(/mm/.test(S.validateAlarm(mk({ mm: 60 }))), 'mm=60 rejected');
+  ok(/days mask/.test(S.validateAlarm(mk({ days: 0 }))), 'weekly with days=0 rejected');
+  ok(/date/.test(S.validateAlarm(mk({ kind: 'once', date: 'nope' }))), 'once without YYYY-MM-DD rejected');
+  ok(/kind/.test(S.validateAlarm(mk({ kind: 'daily' }))), 'unknown kind rejected');
+
+  // --- §11 cap 12 + eviction ---
+  const rows = [];
+  for (let i = 0; i < 11; i++) rows.push({ id: 'alm:a' + i, ver: i + 1, payload: mk({ label: 'a' + i }) });
+  eqStr(S.applyAlarmCap(rows, 1).ok, true, '12th alarm: within cap, no eviction');
+  rows.push({ id: 'alm:disabled-old', ver: 99, payload: mk({ enabled: false, label: 'old' }) }); // 12 live
+  const cap12 = S.applyAlarmCap(rows, 1);
+  eqStr(cap12.ok, true, '13th alarm: cap handled by eviction (not refusal)');
+  eqStr(cap12.evict && cap12.evict.id, 'alm:disabled-old', '13th alarm evicts the oldest disabled alarm');
+  // oldest disabled by ver, not by id: add an older disabled one
+  rows.push({ id: 'alm:disabled-older', ver: 2, payload: mk({ enabled: false, label: 'older' }) });
+  const cap13 = S.applyAlarmCap(rows, 1);
+  eqStr(cap13.evict.id, 'alm:disabled-older', 'eviction picks the LOWEST-ver disabled alarm (oldest)');
+  // all enabled -> refuse
+  const allEnabled = rows.map((r) => ({ ...r, payload: mk({ ...r.payload, enabled: true }) }));
+  const refuse = S.applyAlarmCap(allEnabled, 1);
+  eqStr(refuse.ok, false, 'cap + no disabled alarm -> refusal with a reason');
+  ok(/cap is 12/.test(refuse.reason), 'refusal names the §11 cap');
+
+  // --- §12 16 events/day, drop own lowest priority ---
+  const ev = (id, priority) => ({ id, date: '2026-12-29', hh: 9, mm: 0, title: 'e', priority });
+  const sixteen = [];
+  for (let i = 0; i < 16; i++) sixteen.push(ev('d:' + i, 0));
+  let r16 = S.applyCalDayCap(sixteen, 'd:');
+  eqStr(r16.events.length, 16, '16 events: no drop');
+  eqStr(r16.dropped.length, 0, '16 events: dropped list empty');
+  // 17 own events: the 17th (d:16, priority 5) is the lowest priority -> dropped
+  const seventeen = sixteen.concat([ev('d:16', 5)]);
+  const r17 = S.applyCalDayCap(seventeen, 'd:');
+  eqStr(r17.events.length, 16, '17 own events: capped back to 16');
+  eqStr(r17.dropped.length, 1, '17 own events: exactly one dropped');
+  eqStr(r17.dropped[0].id, 'd:16', 'dropped entry is the own LOWEST priority (largest priority number)');
+  // same overflow with a foreign-prefix entry present: only own entries drop
+  // (15 own + 1 foreign + 2 own = 18 total -> 2 must go, both own)
+  const mixed = sixteen.slice(0, 15).concat([ev('t:x', 0), ev('d:16', 5), ev('d:17', 4)]);
+  const rMix = S.applyCalDayCap(mixed, 'd:');
+  eqStr(rMix.events.length, 16, '19 mixed events: capped back to 16');
+  eqStr(rMix.dropped.map((e) => e.id).sort().join(','), 'd:16,d:17', 'only own-prefix entries dropped (own lowest priorities first)');
+  ok(rMix.events.some((e) => e.id === 't:x'), 'foreign-prefix entry never dropped');
+  // tie on priority -> drop the latest
+  const tie = [ev('d:a', 5), ev('d:b', 5)].concat(Array.from({ length: 15 }, (_, i) => ev('d:c' + i, 0)));
+  const rTie = S.applyCalDayCap(tie, 'd:');
+  eqStr(rTie.dropped[0].id, 'd:b', 'priority tie drops the most recently added');
+
+  // --- §13 todos: cap + working set ---
+  const nowSec = Math.floor(Date.now() / 1000);
+  const mkTodo = (id, done, doneAt) => ({ id, ver: 1, payload: { text: id, done, done_at: doneAt, pri: 1 } });
+  const todos = [
+    mkTodo('todo:open', false, null),
+    mkTodo('todo:fresh-done', true, nowSec - 86400),          // 1d ago: keep
+    mkTodo('todo:edge-done', true, nowSec - 7 * 86400),       // exactly 7d: keep (boundary)
+    mkTodo('todo:stale-done', true, nowSec - 8 * 86400 - 60), // 8d ago: roll off
+  ];
+  const ws = S.todoWorkingSet(todos, nowSec);
+  eqStr(ws.keep.map((r) => r.id).sort().join(','), 'todo:edge-done,todo:fresh-done,todo:open', 'working set = open + done within 7 days');
+  eqStr(ws.rolloff.map((r) => r.id).join(','), 'todo:stale-done', 'done older than 7 days rolls off (§13)');
+  const full = Array.from({ length: 64 }, (_, i) => mkTodo('todo:n' + i, false, null));
+  eqStr(S.applyTodoCap(full).ok, false, '65th todo refused at cap 64');
+  eqStr(S.applyTodoCap(full.slice(0, 63)).ok, true, '64th todo allowed');
+}
+
+async function testTzOccurrence() {
+  console.log('T14 home-TZ date/weekday + §10 occurrence-today');
+  eqStr(S.tzDateStr('UTC', new Date('2026-12-29T23:30:00Z')), '2026-12-29', 'tzDateStr UTC YYYY-MM-DD');
+  eqStr(S.tzDateStr('Pacific/Kiritimati', new Date('2026-12-29T23:30:00Z')), '2026-12-30', 'tzDateStr crosses the date line forward');
+  eqStr(S.tzDateStr('Pacific/Honolulu', new Date('2026-12-29T23:30:00Z')), '2026-12-29', 'tzDateStr behind UTC stays the same day');
+  // 2026-12-28 is a Monday -> bit0 (§11 bit0=Mon)
+  eqStr(S.tzDowBit('UTC', new Date('2026-12-28T12:00:00Z')), 1, '2026-12-28 (Mon) -> bit0 set');
+  eqStr(S.tzDowBit('UTC', new Date('2026-12-27T12:00:00Z')), 64, '2026-12-27 (Sun) -> bit6 set');
+  let threw = false;
+  try { S.tzDateStr('Not/AZone'); } catch (_) { threw = true; }
+  ok(threw, 'invalid tz throws (RangeError from Intl)');
+
+  const monNoonUtc = new Date('2026-12-28T12:00:00Z').getTime();
+  const weekly = { kind: 'weekly', days: 0b0000001, hh: 7, mm: 0 }; // Mondays
+  eqStr(S.alarmOccurrenceToday(weekly, 'UTC', monNoonUtc), '2026-12-28', 'weekly alarm with today\'s bit -> today');
+  eqStr(S.alarmOccurrenceToday({ kind: 'weekly', days: 0b0000010, hh: 7, mm: 0 }, 'UTC', monNoonUtc), null, 'weekly alarm without today\'s bit -> null');
+  const once = { kind: 'once', date: '2026-12-28', hh: 6, mm: 0 };
+  eqStr(S.alarmOccurrenceToday(once, 'UTC', monNoonUtc), '2026-12-28', 'once alarm dated today -> today');
+  eqStr(S.alarmOccurrenceToday({ kind: 'once', date: '2026-12-29', hh: 6, mm: 0 }, 'UTC', monNoonUtc), null, 'once alarm dated tomorrow -> null');
+  // same instant, different home TZ: Mon+Tue mask; UTC says Monday,
+  // Kiritimati (UTC+14) is already Tuesday -> the occurrence follows the HOME tz
+  const monTue = { kind: 'weekly', days: 0b0000011, hh: 7, mm: 0 };
+  eqStr(S.alarmOccurrenceToday(monTue, 'UTC', monNoonUtc), '2026-12-28', 'UTC home: Monday occurrence');
+  eqStr(S.alarmOccurrenceToday(monTue, 'Pacific/Kiritimati', monNoonUtc), '2026-12-29', 'Kiritimati home: same instant is Tuesday -> 2026-12-29');
+}
+
+async function testExitProofFrame() {
+  console.log('T15 §10 exit_proof frame build');
+  const aes1 = nodeCrypto.randomBytes(32);
+  const { K_c2u } = await C.deriveSubkeys(aes1);
+  const alm = 'alm:1b0e9d7a-32c4-4f5e-9a6b-7c8d9e0f1a2b';
+  const now = Math.floor(Date.now() / 1000);
+  const frame = await S.buildExitProofFrame(K_c2u, alm, '2026-12-28', now);
+  const parsed = await C.parseWsFrame(K_c2u, frame, now);
+  eqStr(parsed.kind, 2, 'exit_proof frame is an EVENT frame (kind 0x02)');
+  eqStr(parsed.plaintext.event, 'exit_proof', 'plaintext.event = exit_proof');
+  eqStr(parsed.plaintext.alm, alm, 'plaintext.alm carried');
+  eqStr(parsed.plaintext.date, '2026-12-28', 'plaintext.date carried');
+  eqStr(parsed.plaintext.occ, await C.deriveOcc(K_c2u, alm, '2026-12-28'), 'occ = hex16(HMAC(K_c2u, "occ:"+alm+":"+date)[0:8])');
+}
+
+async function testRetryAndHttp() {
+  console.log('T16 §5 Retry-After parsing + 429 backoff');
+  eqStr(S.retryAfterMs((n) => ({ 'Retry-After': '1' }[n])), 1000, 'Retry-After: 1 -> 1000ms');
+  eqStr(S.retryAfterMs((n) => ({ 'Retry-After': '0' }[n])), 0, 'Retry-After: 0 -> 0ms');
+  eqStr(S.retryAfterMs(() => null, 1500), 1500, 'missing header -> caller fallback');
+  eqStr(S.retryAfterMs((n) => ({ 'Retry-After': '9999' }[n])), S.RETRY_AFTER_MAX_S * 1000, 'absurd header clamped to ' + S.RETRY_AFTER_MAX_S + 's');
+  eqStr(S.retryAfterMs((n) => ({ 'Retry-After': 'soon' }[n]), 2000), 2000, 'non-numeric header -> fallback');
+
+  // fetchJsonWithRetry: two 429s then 200, sleeps honor the header
+  const sleeps = [];
+  let calls = 0;
+  const mkResp = (status) => ({
+    status,
+    headers: { get: (n) => (status === 429 ? '0' : null) },
+    json: async () => (status === 200 ? { hello: 1 } : { error: 'rate' }),
+  });
+  const out = await S.fetchJsonWithRetry(
+    async () => { calls++; return mkResp(calls <= 2 ? 429 : 200); },
+    { sleep: async (ms) => sleeps.push(ms) }
+  );
+  eqStr(out.status, 200, '429 twice then 200: final status 200');
+  eqStr(out.body.hello, 1, '429 backoff: body parsed');
+  eqStr(calls, 3, '429 backoff: exactly 3 fetches');
+  eqStr(sleeps.length, 2, 'one sleep per 429');
+  ok(sleeps.every((ms) => ms === 0), 'sleeps honored Retry-After: 0');
+
+  // gives up after maxRetries and reports
+  let calls2 = 0;
+  const out2 = await S.fetchJsonWithRetry(
+    async () => { calls2++; return mkResp(429); },
+    { maxRetries: 2, sleep: async () => {} }
+  );
+  eqStr(out2.status, 429, 'persistent 429: surfaces after maxRetries');
+  eqStr(out2.gaveUp429, true, 'gaveUp429 flag set');
+  eqStr(calls2, 3, 'persistent 429: 1 + maxRetries calls');
 }
 
 (async () => {
@@ -378,6 +649,12 @@ async function testBearerHex() {
   await testOcc();
   await testJitter();
   await testBearerHex();
+  await testInviteParse();
+  await testInviteUnlock();
+  await testCaps();
+  await testTzOccurrence();
+  await testExitProofFrame();
+  await testRetryAndHttp();
   console.log('----');
   console.log('passed: ' + passed + ', failed: ' + failed + ' (' + ((Date.now() - t0) / 1000).toFixed(1) + 's)');
   if (failed) { console.log('FAILURES:\n' + failures.join('\n')); process.exit(1); }

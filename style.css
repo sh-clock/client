@@ -105,7 +105,8 @@ body { display: flex; flex-direction: column; }
 
 .field { display: flex; flex-direction: column; gap: 0.35rem; }
 .field > span { font-size: 0.8rem; color: var(--fg-muted); font-weight: 600; }
-.field input[type="url"], .field input[type="password"] {
+.field input[type="url"], .field input[type="password"], .field input[type="text"],
+.field input[type="number"], .field input[type="date"], .field select, .field textarea {
   font: inherit;
   color: var(--fg);
   background: var(--surface-2);
@@ -115,6 +116,29 @@ body { display: flex; flex-direction: column; }
   width: 100%;
   transition: border-color .15s;
 }
+.field textarea {
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  resize: vertical;
+  min-height: 4.2rem;
+  word-break: break-all;
+}
+.field input[type="file"] {
+  font-size: 0.72rem;
+  color: var(--fg-muted);
+  max-width: 100%;
+}
+.row { display: inline-flex; align-items: center; gap: 0.4rem; flex-wrap: wrap; }
+.row-spread {
+  display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap;
+  justify-content: space-between;
+}
+.row-spread .muted { font-size: 0.72rem; }
+.days-edit label {
+  display: inline-flex; align-items: center; gap: 0.15rem;
+  font-family: var(--mono); font-size: 0.8rem; color: var(--fg-muted);
+}
+.days-edit input { accent-color: var(--primary); width: auto; }
 .field input:focus {
   outline: 2px solid var(--primary);
   outline-offset: -1px;
@@ -165,6 +189,56 @@ body { display: flex; flex-direction: column; }
   border: 1px solid transparent;
 }
 .btn.text:hover { background: var(--surface-2); }
+.btn.tiny {
+  background: var(--surface-2);
+  color: var(--fg-muted);
+  border: 1px solid var(--outline-soft);
+  padding: 0.2rem 0.65rem;
+  font-size: 0.72rem;
+  width: auto;
+}
+.btn.tiny:hover { color: var(--fg); border-color: var(--outline); }
+.btn.tiny.danger { color: var(--danger); border-color: rgba(255,180,171,.35); }
+
+/* ---------- editors (§11 alarm / §13 todo) ---------- */
+.editor {
+  border: 1px solid var(--outline-soft);
+  border-radius: var(--radius-m);
+  background: var(--surface);
+  padding: 0.9rem;
+  display: flex; flex-direction: column; gap: 0.8rem;
+}
+.editor-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(9.5rem, 1fr));
+  gap: 0.7rem;
+}
+.editor .btn.filled { width: auto; padding: 0.5rem 1.2rem; }
+.card-actions { display: inline-flex; gap: 0.35rem; margin-left: auto; }
+
+/* ---------- ring banner (§10 exit_proof) ---------- */
+.ring-card {
+  border: 1px solid rgba(242,189,124,.5);
+  border-radius: var(--radius-m);
+  padding: 0.8rem 0.95rem;
+  display: flex; align-items: center; gap: 0.7rem; flex-wrap: wrap;
+  background: var(--surface);
+}
+.ring-card .btn.filled { width: auto; padding: 0.45rem 1rem; margin-left: auto; }
+.ev-line.local { border-left-color: var(--ok); }
+.ev-line.local .k { color: var(--ok); }
+
+.foot-wide { gap: 0.75rem; }
+.foot-wide input {
+  font: inherit;
+  font-family: var(--mono);
+  font-size: 0.68rem;
+  color: var(--fg-muted);
+  background: var(--surface-2);
+  border: 1px solid var(--outline-soft);
+  border-radius: var(--radius-s);
+  padding: 0.15rem 0.4rem;
+}
 
 /* ---------- tabs ---------- */
 .tabs {

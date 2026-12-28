@@ -2,34 +2,51 @@
  * clock-v5 web client — app logic (browser)
  *
  * Flow (spec-referenced):
- *   unlock: password -> KEK(argon2id m=65536,t=3,p=1) -> unwrap AES1 (§3/§8.1)
- *           -> subkeys (HKDF) -> GET /config (check ep, §8.2) -> GET /rows (§9)
- *           -> GET /rows/{id} each -> decrypt (§6) -> render (§11-§13)
- *   ws:     GET /ws upgrade with Authorization header (§4/§10); binary frames;
- *           outgoing status {src:"ui",state:null} encrypted with K_c2u;
- *           incoming ring/silenced/snoozed/exit_proof decrypted -> event log;
+ *   unlock: invite (§8.6) -> KEK(argon2id m=65536,t=3,p=1) -> unwrap AES1 (§3/§8.1)
+ *           -> subkeys (HKDF) -> GET /config (invite ep vs config ep, §8.2/§8.6)
+ *           -> GET /rows manifest (§9) -> syncRows (§9a reader obligations)
+ *           -> decrypt (§6) -> render (§11-§13). The invite is destroyed after
+ *           a successful unlock and NEVER persisted.
+ *   ws:     GET /ws upgrade with the Sec-WebSocket-Protocol "clock.v5.<hex64>"
+ *           convention (§4a/§10); binary frames; outgoing status {src:"ui"} and
+ *           exit_proof (§10 ui->clock) encrypted with K_c2u; incoming
+ *           ring/silenced/snoozed/exit_proof -> event log + ring banner;
  *           ping 300s±60 jitter; reconnect backoff 30->600s jittered (§16).
+ *   writes: PUT/DELETE /rows/{id} via lib/sync.js (§9): ver = cached+1, silent
+ *           rebase (adopt + re-apply intent + ver+1), deleted-floor rebase,
+ *           400 stale_epoch -> refetch /config + re-derive + retry once,
+ *           429 -> Retry-After backoff (GET paths too). Alarm editor (§11: cap
+ *           12, 05:00 floor, eviction of the oldest disabled), todo editor
+ *           (§13: cap 64, 7-day done working set with roll-off DELETEs).
+ *           Calendar stays a READ-ONLY viewer (§12: the web client owns no
+ *           entry prefix). Once-alarms self-suppress after a ring (§11).
  *
- * Read-only by design for this milestone: row writes (PUT/DELETE, §9) are a
- * later milestone. Rows UI renders decrypted payloads + raw JSON view.
+ * C5 key hygiene: AUTH_CLOCK is never derived (§3 ledger reserves it for the
+ * clock); lock() zero-fills kek/aes1/K_data/K_c2u.
+ *
+ * License: GPL-3.0 (repo LICENSE).
  */
 (function () {
   'use strict';
 
   const C = window.clockCrypto;
+  const S = window.clockSync;
   const $ = (id) => document.getElementById(id);
   const state = {
-    keys: null,          // {aes1, K_data, K_c2u, AUTH_UI(hex64), AUTH_CLOCK}
+    keys: null,          // {kek?, aes1, K_data, K_c2u, AUTH_UI(hex64), ep} — NO AUTH_CLOCK (C5)
     cfg: null,           // server /config JSON
     base: '',            // server base URL
-    rows: [],            // decrypted rows: [{id, ver, ep, payload, text}]
+    tz: 'UTC',           // home TZ for §10 occ derivation
+    rows: [],            // decrypted cache: [{id, ver, ep, payload}]
     events: [],          // ws event log entries
+    ringing: new Map(),  // alm id -> {date, at} — active rings (exit_proof targets)
+    editAlarmId: null,   // alarm editor: null = creating
     ws: null,
     wsAttempt: 0,
     wsOpen: false,
     pingTimer: null,
     backoffTimer: null,
-    statusTimer: null,   // periodic ui status send while open
+    statusTimer: null,
     lastConfigEp: null,
     locked: true,
   };
@@ -46,12 +63,13 @@
   function setConn(pill, cls, text) { pill.className = 'conn-pill ' + cls; pill.textContent = text; }
   const pad = (n) => String(n).padStart(2, '0');
   const hhmm = (h, m) => pad(h) + ':' + pad(m);
+  const uuid4 = () => (crypto.randomUUID ? crypto.randomUUID()
+    : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+      const r = Math.random() * 16 | 0;
+      return (c === 'x' ? r : (r & 0x3 | 0x8)).toString(16);
+    }));
 
-  // §11: client-enforced 05:00 floor — decrypted alarms with hh<5 are treated
-  // as corrupted and ignored (spec rule). Rendered alarms respect this.
-  const ALARM_FLOOR_HH = 5;
-
-  // =================== server URL handling ===================
+  // =================== server URL + TZ ===================
   function loadBase() {
     try {
       const stored = localStorage.getItem('clock.base');
@@ -63,8 +81,7 @@
     let s = (u || '').trim();
     if (!s) return '';
     if (!/^https?:\/\//i.test(s)) s = 'https://' + s;
-    s = s.replace(/\/+$/, '');
-    return s;
+    return s.replace(/\/+$/, '');
   }
   function saveBase() {
     try {
@@ -73,163 +90,218 @@
       localStorage.setItem('clock.base.remember', $('remember-url').checked ? '1' : '0');
     } catch (_) {}
   }
-
-  // =================== fetch with bearer (§4) ===================
-  async function api(path, opts = {}) {
-    const url = state.base + path;
-    const headers = Object.assign({}, opts.headers || {});
-    headers.Authorization = 'Bearer ' + state.keys.AUTH_UI; // hex64 on EVERY request
-    const r = await fetch(url, Object.assign({}, opts, { headers }));
-    return r;
+  function loadTz() {
+    let tz = '';
+    try { tz = localStorage.getItem('clock.tz') || ''; } catch (_) {}
+    if (!tz) {
+      try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; }
+      catch (_) { tz = 'UTC'; }
+    }
+    state.tz = tz;
+    $('tz-input').value = tz;
+  }
+  function saveTz(tz) {
+    state.tz = tz;
+    try { localStorage.setItem('clock.tz', tz); } catch (_) {}
+  }
+  function validTz(tz) {
+    try { S.tzDateStr(tz); return true; } catch (_) { return false; }
   }
 
-  // =================== unlock flow ===================
-  // The salt circularity (salt lives in /config behind a bearer that is derived
-  // from AES1 that needs the salt) is broken the way the CLI does it (§3):
-  // the salt is cached locally. First unlock: the user pastes the salt once.
-  // Salt is public by spec (§2: "random, stored clear in config").
-  async function unlock2() {
-    const pw = $('password').value;
-    const base = normBase($('server-url').value);
+  // =================== API layer (§4 bearer, §5 429 backoff) ===================
+  function authHeaders() { return { Authorization: 'Bearer ' + state.keys.AUTH_UI }; }
+
+  // GET with §5 429 backoff — surfaces the backoff in the status line.
+  async function apiGet(path) {
+    return S.fetchJsonWithRetry(() => fetch(state.base + path, { headers: authHeaders() }), {
+      sleep: async (ms) => {
+        setConn($('conn'), 'warn', '429 backoff ' + Math.round(ms / 1000) + 's');
+        await new Promise((r) => setTimeout(r, ms));
+      },
+    });
+  }
+  // single-shot PUT/DELETE (writeRow/deleteRow own their retry policy)
+  async function apiPut(id, body) {
+    const r = await fetch(state.base + '/rows/' + encodeURIComponent(id), {
+      method: 'PUT',
+      headers: Object.assign({ 'Content-Type': 'application/json' }, authHeaders()),
+      body: JSON.stringify(body),
+    });
+    let jb = null; try { jb = await r.json(); } catch (_) {}
+    return { status: r.status, body: jb, retryAfterMs: S.retryAfterMs((n) => r.headers.get(n)) };
+  }
+  async function apiDel(id, ver) {
+    const r = await fetch(state.base + '/rows/' + encodeURIComponent(id) + '?ver=' + ver, {
+      method: 'DELETE', headers: authHeaders(),
+    });
+    let jb = null; try { jb = await r.json(); } catch (_) {}
+    return { status: r.status, body: jb };
+  }
+
+  // §9a R4: validate /config shape before acting on it.
+  function checkConfigShape(cfg) {
+    if (!cfg || typeof cfg !== 'object') return '/config body is not an object';
+    if (!Number.isInteger(cfg.ep) || cfg.ep < 1) return '/config ep is invalid (§9a R4: ep=0 rejected)';
+    if (!/^[0-9a-f]{32}$/.test(cfg.salt || '')) return '/config salt is not 32 hex chars';
+    let w = null;
+    try { w = C.b64decode(cfg.wrapped || ''); } catch (_) { return '/config wrapped is not base64'; }
+    if (w.length !== 60) return '/config wrapped is not 60 bytes';
+    if (cfg.kdf && cfg.kdf !== 'argon2id') return 'unsupported kdf: ' + cfg.kdf;
+    return null;
+  }
+
+  // §9 stale_epoch hook for writeRow: refetch /config, re-derive what we can
+  // from the existing KEK (password path only), retry once. Returns null when
+  // the phone must re-unlock (§15 Type B: "phones re-derive at next unlock").
+  async function refetchKeysAfterEpochMove() {
+    const r = await apiGet('/config');
+    if (r.status !== 200) throw new Error('could not refetch /config after stale_epoch (HTTP ' + r.status + ')');
+    const shapeErr = checkConfigShape(r.body);
+    if (shapeErr) throw new Error(shapeErr);
+    if (r.body.ep === state.keys.ep) return null; // race, not an epoch move -> surface
+    if (!state.keys.kek) return null; // passwordless invite client: cannot re-derive -> re-unlock
+    let aes1;
+    try {
+      aes1 = await C.unwrapAes1(state.keys.kek, C.b64decode(r.body.wrapped));
+    } catch (_) { return null; } // wrap moved under a new password -> re-unlock
+    const subs = await C.deriveSubkeys(aes1);
+    if (C.enc.hex(subs.AUTH_UI) !== state.keys.AUTH_UI) return null; // tokens rotated -> re-unlock
+    // adopt the re-derived keys + epoch
+    state.keys.aes1 = aes1;
+    state.keys.K_data = subs.K_data;
+    state.keys.K_c2u = subs.K_c2u;
+    state.keys.ep = r.body.ep;
+    state.cfg = r.body;
+    state.lastConfigEp = r.body.ep;
+    $('ep-line').textContent = 'ep ' + r.body.ep + ' (re-derived after epoch move)';
+    return { ep: r.body.ep, kData: subs.K_data };
+  }
+
+  // §9 write through lib/sync.js with this app's transport injected.
+  async function doWriteRow(id, cachedVer, cachedPayload, intent) {
+    const r = await S.writeRow({
+      id, ep: state.keys.ep, kData: state.keys.K_data,
+      cachedVer, cachedPayload, intent,
+      put: (b) => apiPut(id, b),
+      refetchKeys: refetchKeysAfterEpochMove,
+    });
+    if (r.ep !== state.keys.ep) state.keys.ep = r.ep;
+    if (r.kData && r.kData !== state.keys.K_data) state.keys.K_data = r.kData;
+    return r;
+  }
+  async function doDeleteRow(id, ver) {
+    return S.deleteRow({ id, ver, del: (v) => apiDel(id, v) });
+  }
+
+  // =================== unlock flow (§8.6 invite, first-unlock path) ===================
+  async function unlock() {
     setErr($('gate-error'), null);
+    const base = normBase($('server-url').value);
     if (!base) { setErr($('gate-error'), 'Set the server URL first (your Worker base URL).'); return; }
-    if (pw.length < 40) { setErr($('gate-error'), 'Password must be ≥ 40 characters (§2).'); return; }
+
+    const inviteText = $('invite-json').value.trim();
+    if (!inviteText) {
+      setErr($('gate-error'), 'Paste the invite JSON (or load the .json file) — §8.6. It comes from the CLI or the clock\'s pairing screen.');
+      return;
+    }
+    let invite;
+    try { invite = S.parseInvite(inviteText); }
+    catch (e) { setErr($('gate-error'), e.message || String(e)); return; }
+
+    const pw = invite.passwordless ? null : $('password').value;
+    if (!invite.passwordless && pw.length < C.PASSWORD_LEN_MIN) {
+      setErr($('gate-error'), 'Password must be ≥ ' + C.PASSWORD_LEN_MIN + ' characters (§2).');
+      return;
+    }
 
     state.base = base;
     saveBase();
 
-    // salt: cached, or pasted on first unlock (salt is public, §2)
-    let saltHex = '';
-    try { saltHex = (localStorage.getItem('clock.salt') || '').trim(); } catch (_) {}
-    if (!saltHex) {
-      saltHex = prompt('First unlock on this device: paste the KDF salt (hex, 32 chars, 16 bytes — NOT a secret, §2).\nIt comes from the CLI bootstrap output / server config and will be cached here after this unlock.') || '';
-      if (!saltHex) { setErr($('gate-error'), 'Salt is required for the first unlock on this device (see README).'); return; }
-      if (!/^[0-9a-fA-F]{32}$/.test(saltHex)) { setErr($('gate-error'), 'Salt must be 32 hex chars (16 bytes).'); return; }
-      try { localStorage.setItem('clock.salt', saltHex.toLowerCase()); } catch (_) {}
-    }
-    const salt = saltHex.match(/../g).map((h) => parseInt(h, 16));
-    if (salt.length !== 16) { setErr($('gate-error'), 'Bad salt length.'); return; }
-
     $('unlock-btn').disabled = true;
-    $('unlock-btn').textContent = 'deriving… argon2id 64 MiB, hold on';
+    $('unlock-btn').textContent = invite.passwordless ? 'deriving subkeys…' : 'deriving… argon2id 64 MiB, hold on';
     setConn($('gate-conn'), 'warn', 'deriving');
+    show($('gate-conn'), true);
 
-    let t0 = performance.now();
     let keys;
     try {
-      keys = await deriveKeys(pw, new Uint8Array(salt));
-    } catch (e) {
-      restoreUnlock(e.message || String(e)); return;
-    }
-    const dt = ((performance.now() - t0) / 1000).toFixed(1);
-    state.keys = keys;
-    state.locked = false;
-
-    // GET /config with real bearer; verify kdf params + wrapped + ep
-    let cfg;
-    try {
-      const r = await api('/config');
-      if (r.status === 404 && (r.headers.get('content-length') || '0') === '0') {
-        throw new Error('empty 404 on /config — wrong password (AUTH_UI rejected) or no bootstrap');
-      }
-      if (!r.ok) throw new Error('HTTP ' + r.status + ' from /config');
-      cfg = await r.json();
-      if (!cfg.wrapped || !cfg.salt) throw new Error('/config missing wrapped/salt');
-      if (cfg.kdf && cfg.kdf !== 'argon2id') throw new Error('unsupported kdf: ' + cfg.kdf);
-      // re-derive against the server's authoritative salt if it differs from cached
-      if (cfg.salt.toLowerCase() !== saltHex.toLowerCase()) {
-        const salt2 = cfg.salt.match(/../g).map((h) => parseInt(h, 16));
-        keys = await deriveKeys(pw, new Uint8Array(salt2));
-        state.keys = keys;
-        try { localStorage.setItem('clock.salt', cfg.salt.toLowerCase()); } catch (_) {}
-      }
+      keys = await S.unlockWithInvite(invite, pw);
     } catch (e) {
       restoreUnlock(e.message || String(e));
       return;
     }
-    state.cfg = cfg;
-    state.lastConfigEp = cfg.ep;
+    state.keys = keys;
+    state.locked = false;
 
-    // unwrap AES1 from config.wrapped (60B), then re-derive subkeys
+    // GET /config with the derived bearer; compare ep against the invite (§8.6)
+    let cfg;
     try {
-      const wrapped = C.b64decode(cfg.wrapped);
-      if (wrapped.length !== 60) throw new Error('config.wrapped is not 60B');
-      const aes1 = await C.unwrapAes1(keys.kek, wrapped);
-      state.keys = await finalizeKeys(aes1);
+      const r = await S.fetchJsonWithRetry(
+        () => fetch(base + '/config', { headers: { Authorization: 'Bearer ' + keys.AUTH_UI } })
+      );
+      if (r.status === 404) {
+        throw new Error('server returned an empty 404 for /config — the invite bearer was rejected (AUTH_UI rotated via §8.4, or wrong server URL)');
+      }
+      if (r.status !== 200) throw new Error('HTTP ' + r.status + ' from /config');
+      cfg = r.body;
+      const shapeErr = checkConfigShape(cfg);
+      if (shapeErr) throw new Error(shapeErr);
+      const stale = S.checkInviteEpoch(invite, cfg.ep);
+      if (stale) throw new Error(stale);
     } catch (e) {
-      restoreUnlock('unwrap failed — wrong password (bad GCM tag on AES1): ' + (e.message || e));
+      S.zeroKeys(state.keys);
+      state.keys = null; state.locked = true;
+      restoreUnlock(e.message || String(e));
       return;
     }
+
+    state.cfg = cfg;
+    state.lastConfigEp = cfg.ep;
+    state.keys.ep = cfg.ep;
+
+    // §8.6: the invite is destroyed after first unlock — wipe every copy.
+    $('invite-json').value = '';
+    $('invite-file').value = '';
+    $('invite-hint').textContent = 'invite consumed (destroyed — it is never stored)';
 
     show($('gate'), false);
     show($('app'), true);
     $('gate-net').textContent = '';
     setConn($('conn'), 'ok', 'http');
-    $('ep-line').textContent = 'ep ' + cfg.ep + ' · kdf argon2id m=' + (cfg.kdf_params ? cfg.kdf_params.m_kib : '?') + ' · KEK in ' + dt + 's';
+    $('ep-line').textContent = 'ep ' + cfg.ep + ' · kdf argon2id m=' + (cfg.kdf_params ? cfg.kdf_params.m_kib : '?') + ' · tz ' + state.tz;
 
-    // fetch + render rows
     await loadRows();
-    // connect WS
     connectWs();
-    // §8.2: refetch /config at every sync-session start is done at unlock;
-    // periodic re-check is unnecessary for a read-only viewer, but do it on reload:
-  }
-
-  // password -> KEK (argon2id) -> [subkeys need AES1, so KEK stage first]
-  async function deriveKeys(pw, salt) {
-    const kek = await C.deriveKekFromPassword(pw, salt);
-    return { kek };
-  }
-  // AES1 -> subkeys + bearer hex
-  async function finalizeKeys(aes1) {
-    const subs = await C.deriveSubkeys(aes1);
-    return {
-      aes1,
-      kek: state.keys ? state.keys.kek : null,
-      K_data: subs.K_data,
-      K_c2u: subs.K_c2u,
-      AUTH_UI: C.enc.hex(subs.AUTH_UI),
-      AUTH_CLOCK: C.enc.hex(subs.AUTH_CLOCK),
-    };
   }
 
   function restoreUnlock(msg) {
     $('unlock-btn').disabled = false;
     $('unlock-btn').textContent = 'Unlock';
     setConn($('gate-conn'), 'bad', 'failed');
+    show($('gate-conn'), true);
     setErr($('gate-error'), msg);
     state.keys = null; state.locked = true;
-    try { localStorage.removeItem('clock.salt'); } catch (_) {}
   }
 
-  // =================== rows: fetch, decrypt, render ===================
+  // =================== rows: sync (§9a), render, write (§9) ===================
   async function loadRows() {
     const lists = { alarms: $('alarms-list'), calendar: $('calendar-list'), todos: $('todos-list') };
     for (const k in lists) lists[k].innerHTML = '<div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div>';
     try {
-      // §9: GET /rows -> manifest {rows:[{id,ver,ep}]}
-      const r = await api('/rows');
-      if (!r.ok) throw new Error('HTTP ' + r.status + ' from /rows');
-      const manifest = await r.json();
-      const items = (manifest && manifest.rows) || [];
-      // fetch each envelope
-      const envelopes = await Promise.all(items.map(async (m) => {
-        const rr = await api('/rows/' + encodeURIComponent(m.id));
-        if (!rr.ok) return null;
-        return await rr.json();
-      }));
-      // decrypt each (§6)
-      const out = [];
-      for (const env of envelopes) {
-        if (!env || !env.id) continue;
-        try {
-          const { payload, text } = await C.decryptRow(state.keys.K_data, env);
-          out.push({ id: env.id, ver: env.ver, ep: env.ep, payload, text });
-        } catch (_) {
-          out.push({ id: env.id, ver: env.ver, ep: env.ep, payload: null, text: null, undecryptable: true });
-        }
+      const man = await apiGet('/rows');
+      if (man.status !== 200 || !man.body || !Array.isArray(man.body.rows)) {
+        throw new Error('HTTP ' + man.status + ' from /rows');
       }
-      state.rows = out;
+      const res = await S.syncRows({
+        cachedRows: state.rows,
+        manifestRows: man.body.rows,
+        fetchEnvelope: async (id) => {
+          const r = await apiGet('/rows/' + encodeURIComponent(id));
+          return r.status === 200 ? r.body : null;
+        },
+        kData: state.keys.K_data,
+      });
+      state.rows = res.rows;
+      await todoRolloff(); // §13: roll done-and-old todos off via DELETE
       renderAll();
       setConn($('conn'), state.wsOpen ? 'ok' : 'warn', state.wsOpen ? 'live' : 'http');
     } catch (e) {
@@ -238,10 +310,140 @@
     }
   }
 
+  // §13 working set: done todos older than 7 days roll off via ver-conditioned DELETE.
+  async function todoRolloff() {
+    const todos = state.rows.filter((r) => r.id.startsWith('todo:'));
+    const { keep, rolloff } = S.todoWorkingSet(todos);
+    for (const r of rolloff) {
+      try { await doDeleteRow(r.id, r.ver); } catch (_) { /* next sync retries */ }
+    }
+    if (rolloff.length) {
+      state.rows = state.rows.filter((r) => !rolloff.some((x) => x.id === r.id));
+    }
+  }
+
+  // -------- alarm editor (§11) --------
+  function openAlarmEditor(row) {
+    state.editAlarmId = row ? row.id : null;
+    const p = row ? row.payload : null;
+    $('al-kind').value = p ? p.kind : 'weekly';
+    $('al-hh').value = p ? p.hh : '';
+    $('al-mm').value = p ? p.mm : '';
+    $('al-label').value = p ? (p.label || '') : '';
+    $('al-enabled').checked = p ? !!p.enabled : true;
+    $('al-require-exit').checked = p ? !!p.require_exit : false;
+    $('al-date').value = p && p.date ? p.date : '';
+    const days = p && Number.isInteger(p.days) ? p.days : 0;
+    for (const cb of $('al-days').querySelectorAll('input[type=checkbox]')) {
+      cb.checked = !!((days >> Number(cb.dataset.bit)) & 1);
+    }
+    syncEditorFields();
+    setErr($('al-editor-error'), null);
+    show($('alarm-editor'), true);
+    $('al-kind').focus();
+  }
+  function syncEditorFields() {
+    const weekly = $('al-kind').value === 'weekly';
+    show($('al-days-field'), weekly);
+    show($('al-date-field'), !weekly);
+    $('al-hh').min = S.CAPS.ALARM_FLOOR_HH; // §11 05:00 floor enforced in the editor
+  }
+  function readAlarmForm() {
+    let days = 0;
+    for (const cb of $('al-days').querySelectorAll('input[type=checkbox]')) {
+      if (cb.checked) days |= 1 << Number(cb.dataset.bit);
+    }
+    return {
+      kind: $('al-kind').value,
+      days,
+      date: $('al-date').value || undefined,
+      hh: Number($('al-hh').value),
+      mm: Number($('al-mm').value),
+      label: $('al-label').value,
+      enabled: $('al-enabled').checked,
+      require_exit: $('al-require-exit').checked,
+    };
+  }
+  async function saveAlarm() {
+    const p = readAlarmForm();
+    const invalid = S.validateAlarm(p); // §11 shape + 05:00 floor
+    if (invalid) { setErr($('al-editor-error'), invalid); return; }
+
+    const isEdit = !!state.editAlarmId;
+    const validAlarms = state.rows.filter((r) => r.id.startsWith('alm:') && r.payload && !S.validateAlarm(r.payload));
+    if (!isEdit) {
+      // §11 cap 12: over cap -> evict the oldest disabled alarm
+      const cap = S.applyAlarmCap(validAlarms, 1);
+      if (!cap.ok) { setErr($('al-editor-error'), cap.reason); return; }
+      if (cap.evict) {
+        try { await doDeleteRow(cap.evict.id, cap.evict.ver); }
+        catch (e) { setErr($('al-editor-error'), 'eviction failed: ' + (e.message || e)); return; }
+      }
+    }
+    const cached = isEdit ? state.rows.find((r) => r.id === state.editAlarmId) : null;
+    const id = isEdit ? state.editAlarmId : 'alm:' + uuid4();
+    try {
+      await doWriteRow(id, cached ? cached.ver : 0, cached ? cached.payload : null, () => p);
+    } catch (e) {
+      setErr($('al-editor-error'), 'write failed: ' + (e.message || e));
+      return;
+    }
+    closeAlarmEditor();
+    await loadRows();
+  }
+  function closeAlarmEditor() {
+    state.editAlarmId = null;
+    show($('alarm-editor'), false);
+  }
+  async function deleteAlarm(id) {
+    const row = state.rows.find((r) => r.id === id);
+    if (!row) return;
+    try { await doDeleteRow(id, row.ver); }
+    catch (e) { setErr($('app-error'), 'delete failed: ' + (e.message || e)); return; }
+    if (state.editAlarmId === id) closeAlarmEditor();
+    await loadRows();
+  }
+
+  // -------- todo editor (§13) --------
+  async function addTodo() {
+    setErr($('todo-error'), null);
+    const text = $('todo-text').value.trim();
+    if (!text) { setErr($('todo-error'), 'Todo text is required.'); return; }
+    const working = S.todoWorkingSet(state.rows.filter((r) => r.id.startsWith('todo:'))).keep;
+    const cap = S.applyTodoCap(working);
+    if (!cap.ok) { setErr($('todo-error'), cap.reason); return; }
+    const payload = { text, done: false, done_at: null, pri: Number($('todo-pri').value) };
+    try {
+      await doWriteRow('todo:' + uuid4(), 0, null, () => payload);
+    } catch (e) {
+      setErr($('todo-error'), 'write failed: ' + (e.message || e));
+      return;
+    }
+    $('todo-text').value = '';
+    await loadRows();
+  }
+  async function toggleTodo(id) {
+    const row = state.rows.find((r) => r.id === id);
+    if (!row || !row.payload) return;
+    const nowDone = !row.payload.done;
+    try {
+      await doWriteRow(id, row.ver, row.payload, (base) => ({
+        ...base, done: nowDone, done_at: nowDone ? Math.floor(Date.now() / 1000) : null,
+      }));
+    } catch (e) { setErr($('app-error'), 'write failed: ' + (e.message || e)); return; }
+    await loadRows();
+  }
+  async function deleteTodo(id) {
+    const row = state.rows.find((r) => r.id === id);
+    if (!row) return;
+    try { await doDeleteRow(id, row.ver); }
+    catch (e) { setErr($('app-error'), 'delete failed: ' + (e.message || e)); return; }
+    await loadRows();
+  }
+
   // -------- renderers (§11 alarms / §12 calendar / §13 todos) --------
   const DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
   function dayBits(days) {
-    // §11: bit0=Mon .. bit6=Sun
     let out = '';
     for (let i = 0; i < 7; i++) {
       const on = (days >> i) & 1;
@@ -252,20 +454,15 @@
   }
 
   function renderAll() {
-    renderAlarms(); renderCalendar(); renderTodos(); renderRaw(); renderEvents();
+    renderAlarms(); renderCalendar(); renderTodos(); renderRaw(); renderEvents(); renderRingBanner();
   }
 
   function renderAlarms() {
     const host = $('alarms-list');
     const alarms = state.rows.filter((r) => r.id.startsWith('alm:') && r.payload);
-    const good = alarms.filter((r) => {
-      const p = r.payload;
-      const okShape = p && (p.kind === 'weekly' || p.kind === 'once') && Number.isInteger(p.hh) && Number.isInteger(p.mm);
-      // §11: hh < 5 => corrupted, ignored
-      return okShape && p.hh >= ALARM_FLOOR_HH;
-    });
+    const good = alarms.filter((r) => !S.validateAlarm(r.payload));
     const corrupted = alarms.length - good.length;
-    $('count-alarms').textContent = good.length + (corrupted ? ' (+' + corrupted + ' bad)' : '');
+    $('count-alarms').textContent = good.length + '/' + S.CAPS.ALARMS + (corrupted ? ' (+' + corrupted + ' bad)' : '');
     if (!good.length) { host.innerHTML = '<div class="empty">no alarms (or all undecryptable)</div>'; return; }
     host.innerHTML = good.map((r) => {
       const p = r.payload;
@@ -279,19 +476,22 @@
       ].join(' ');
       return '<div class="card' + (p.enabled ? '' : ' dimmed') + '">' +
         '<span class="title">' + esc(p.label || '(no label)') + '</span>' + when + flags +
-        '<span class="meta">v' + r.ver + '</span></div>';
+        '<span class="meta">v' + r.ver + '</span>' +
+        '<span class="card-actions">' +
+        '<button class="btn tiny" data-act="alarm-edit" data-id="' + esc(r.id) + '">edit</button>' +
+        '<button class="btn tiny danger" data-act="alarm-del" data-id="' + esc(r.id) + '">del</button>' +
+        '</span></div>';
     }).join('');
   }
 
   function renderCalendar() {
     const host = $('calendar-list');
-    // §12: render today + next 7 days from cal:{yyyymmdd} buckets
+    // §12: render today + next 7 days from cal:{yyyymmdd} buckets (viewer only)
     const byDay = new Map();
     const today = new Date();
     const iso = (d) => d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
     const wanted = [];
     for (let i = 0; i < 8; i++) { const d = new Date(today); d.setDate(d.getDate() + i); wanted.push(iso(d)); }
-    const bucketDate = (id) => id.slice(4); // cal:20261227 -> 20261227
     for (const r of state.rows) {
       if (!r.id.startsWith('cal:') || !r.payload || !Array.isArray(r.payload.events)) continue;
       for (const ev of r.payload.events) {
@@ -310,7 +510,7 @@
         evs.map((ev) => '<div class="card"><span class="time">' + hhmm(ev.hh, ev.mm) + '</span>' +
           '<span class="title">' + esc(ev.title || '(untitled)') + '</span>' +
           (ev.priority ? '<span class="badge pri">P' + esc(ev.priority) + '</span>' : '') +
-          '<span class="meta">' + esc(String(ev.id || '').split(':')[0] === 'd' ? 'DAVx' : 'todo') + '</span></div>').join('') +
+          '<span class="meta">' + esc(String(ev.id || '').split(':')[0] === 'd' ? 'DAVx' : 'trudido') + '</span></div>').join('') +
         '</div>';
     }
     $('count-calendar').textContent = total;
@@ -322,14 +522,8 @@
     const host = $('todos-list');
     const todos = state.rows.filter((r) => r.id.startsWith('todo:') && r.payload);
     // §13 working set: done=false + done within 7 days
-    const cutoff = Math.floor(Date.now() / 1000) - 7 * 86400;
-    const visible = todos.filter((r) => {
-      const p = r.payload;
-      if (!p || typeof p.text !== 'string') return false;
-      if (!p.done) return true;
-      return Number.isFinite(p.done_at) && p.done_at >= cutoff;
-    });
-    $('count-todos').textContent = visible.length;
+    const { keep: visible } = S.todoWorkingSet(todos);
+    $('count-todos').textContent = visible.length + '/' + S.CAPS.TODOS;
     if (!visible.length) { host.innerHTML = '<div class="empty">no todos in working set</div>'; return; }
     visible.sort((a, b) => ((a.payload.done ? 1 : 0) - (b.payload.done ? 1 : 0)) || ((a.payload.pri || 0) - (b.payload.pri || 0)));
     host.innerHTML = visible.map((r) => {
@@ -338,7 +532,11 @@
         (p.done ? '<span class="badge disabled">done</span>' : '<span class="badge enabled">open</span>') +
         '<span class="todo-text' + (p.done ? ' todo-done' : '') + '">' + esc(p.text) + '</span>' +
         (p.pri ? '<span class="badge pri">P' + esc(p.pri) + '</span>' : '') +
-        '<span class="meta">v' + r.ver + '</span></div>';
+        '<span class="meta">v' + r.ver + '</span>' +
+        '<span class="card-actions">' +
+        '<button class="btn tiny" data-act="todo-toggle" data-id="' + esc(r.id) + '">' + (p.done ? 'reopen' : 'done') + '</button>' +
+        '<button class="btn tiny danger" data-act="todo-del" data-id="' + esc(r.id) + '">del</button>' +
+        '</span></div>';
     }).join('');
   }
 
@@ -354,13 +552,12 @@
     if (e.plaintext.event) {
       const name = e.plaintext.event;
       const alm = String(e.plaintext.alm || '').slice(0, 18) + '…';
-      return '<div class="ev-line"><span class="k">' + esc(name) + '</span>' +
+      return '<div class="ev-line' + (e.local ? ' local' : '') + '"><span class="k">' + esc(name) + '</span>' +
         '<span>' + esc(alm) + '</span>' +
         (e.plaintext.date ? '<span class="meta">' + esc(e.plaintext.date) + '</span>' : '') +
         (e.plaintext.occ ? '<span class="meta">occ ' + esc(e.plaintext.occ) + '</span>' : '') +
         '<span class="t">' + esc(t) + '</span></div>';
     }
-    // status frame
     const p = e.plaintext;
     const bits = [p.src, p.state != null ? 'state=' + p.state : '', p.battery != null ? 'batt=' + p.battery + '%' : '',
       p.charging != null ? (p.charging ? 'charging' : 'discharging') : '',
@@ -368,12 +565,54 @@
     return '<div class="ev-line status"><span class="k">status</span><span>' + esc(bits) + '</span><span class="t">' + esc(t) + '</span></div>';
   }
 
+  // -------- ring banner: §10 exit_proof targets --------
+  function renderRingBanner() {
+    const host = $('ring-banner');
+    const cutoff = Date.now() - 15 * 60 * 1000; // show recent rings only
+    const active = [...state.ringing.entries()].filter(([, v]) => v.at >= cutoff);
+    if (!active.length) { show(host, false); host.innerHTML = ''; return; }
+    show(host, true);
+    host.innerHTML = active.map(([alm]) => {
+      const row = state.rows.find((r) => r.id === alm);
+      const label = row && row.payload ? (row.payload.label || alm) : alm;
+      return '<div class="ring-card surface">' +
+        '<span class="badge exit">RINGING</span> <span class="title">' + esc(label) + '</span>' +
+        '<button class="btn filled" data-act="prove-exit" data-id="' + esc(alm) + '">prove exit</button>' +
+        '</div>';
+    }).join('');
+  }
+
+  async function proveExit(almId) {
+    if (!state.ws || state.ws.readyState !== 1) {
+      setErr($('app-error'), 'ws is not open — exit_proof cannot be sent (§10); retry when live');
+      return;
+    }
+    const info = state.ringing.get(almId);
+    const row = state.rows.find((r) => r.id === almId);
+    // §10: derive occ for the alarm's occurrence TODAY in the home TZ; the
+    // ring frame's date is authoritative when we have it.
+    let date = info && info.date;
+    if (!date && row && row.payload) date = S.alarmOccurrenceToday(row.payload, state.tz);
+    if (!date) date = S.tzDateStr(state.tz);
+    try {
+      const frame = await S.buildExitProofFrame(state.keys.K_c2u, almId, date);
+      state.ws.send(frame);
+      state.events.unshift({ kind: 2, plaintext: { event: 'exit_proof_sent', alm: almId, date }, recvAt: Date.now(), local: true });
+      if (state.events.length > 500) state.events.length = 500;
+      renderEvents();
+    } catch (e) {
+      setErr($('app-error'), 'exit_proof failed: ' + (e.message || e));
+    }
+  }
+
   function renderRaw() {
     const pretty = state.rows.map((r) => ({
-      id: r.id, ver: r.ver, ep: r.ep,
-      payload: r.undecryptable ? '<<DECRYPT FAILED>>' : JSON.parse(r.text),
+      id: r.id, ver: r.ver, ep: r.ep, payload: r.payload || '<<DECRYPT FAILED>>',
     }));
-    $('raw-json').textContent = JSON.stringify({ config: { ep: state.cfg && state.cfg.ep, ver: state.cfg && state.cfg.ver }, rows: pretty }, null, 2);
+    $('raw-json').textContent = JSON.stringify({
+      config: { ep: state.cfg && state.cfg.ep, ver: state.cfg && state.cfg.ver },
+      rows: pretty,
+    }, null, 2);
   }
 
   $('raw-copy') && $('raw-copy').addEventListener('click', async () => {
@@ -394,11 +633,8 @@
     setConn($('conn'), state.wsOpen ? 'ok' : 'warn', state.wsOpen ? 'live' : 'connecting');
     let ws;
     try {
-      // §4: the WS upgrade carries the same bearer header. Browsers cannot set
-      // Authorization on WebSocket(), so we pass it as the Sec-WebSocket-Protocol
-      // sub-protocol token ("clock.v5.<hex64>") — a header the server can read
-      // on the upgrade request and bind the connection class from (§10).
-      // See README (WebSocket auth) for the exact convention.
+      // §4a (v5.1 A5): browsers cannot set Authorization on WebSocket(); the
+      // bearer rides the sub-protocol "clock.v5.<hex64>" instead.
       const proto = 'clock.v5.' + state.keys.AUTH_UI;
       ws = new WebSocket(url, [proto]);
     } catch (e) { scheduleReconnect(); return; }
@@ -411,11 +647,8 @@
       clearTimeout(state.backoffTimer);
       setConn($('conn'), 'ok', 'live');
       $('ws-line').textContent = 'ws open';
-      // §10: send the UI status frame, encrypted under K_c2u, AAD binds kind+ts
       await sendStatus(null);
-      // keepalive: ping every 300s ± 60s jitter
       schedulePing();
-      // periodic status while connected (advisory)
       state.statusTimer = setInterval(() => sendStatus(null).catch(() => {}), 60000);
     };
     ws.onmessage = async (ev) => {
@@ -424,13 +657,13 @@
         const parsed = await C.parseWsFrame(state.keys.K_c2u, new Uint8Array(ev.data));
         state.events.unshift({ kind: parsed.kind, plaintext: parsed.plaintext, recvAt: Date.now() });
         if (state.events.length > 500) state.events.length = 500;
+        if (parsed.plaintext && parsed.plaintext.event === 'ring') onRing(parsed.plaintext);
         renderEvents();
-        // events update alarm state hints (e.g. ring)
       } catch (e) {
         if (e && e.replay) {
           state.events.unshift({ kind: 'replay', plaintext: { event: 'replay_rejected', detail: e.message }, recvAt: Date.now() });
           renderEvents();
-        } // else: undecryptable frame — log nothing (server relayed junk); count only
+        } // else: undecryptable frame — log nothing (server relayed junk)
       }
     };
     ws.onclose = () => {
@@ -444,6 +677,19 @@
     ws.onerror = () => { /* handled by onclose */ };
   }
 
+  // §11 phone-side self-suppression: after a ring event for a once-alarm,
+  // set enabled=false locally and PUT the update.
+  function onRing(pt) {
+    state.ringing.set(pt.alm, { date: pt.date || null, at: Date.now() });
+    renderRingBanner();
+    const row = state.rows.find((r) => r.id === pt.alm);
+    if (row && row.payload && row.payload.kind === 'once' && row.payload.enabled) {
+      doWriteRow(row.id, row.ver, row.payload, (base) => ({ ...base, enabled: false }))
+        .then(() => loadRows())
+        .catch(() => { /* next sync picks it up */ });
+    }
+  }
+
   async function sendStatus(stateVal) {
     if (!state.ws || state.ws.readyState !== 1) return;
     // §10 status plaintext: {src:"ui", state:...}; fields optional/null
@@ -455,8 +701,6 @@
     clearTimeout(state.pingTimer);
     const ms = C.pingIntervalMs(); // 300s ± 60s jitter (§10)
     state.pingTimer = setTimeout(() => {
-      // ping: a status frame doubles as an application-level ping; also
-      // ws.ping isn't available in browser WS, so we send a status frame.
       sendStatus(null).catch(() => {});
       if (state.wsOpen) schedulePing();
     }, ms);
@@ -474,50 +718,119 @@
   // =================== lock / ui events ===================
   function lock() {
     state.locked = true;
-    // zero keys
-    if (state.keys) {
-      state.keys.aes1 && state.keys.aes1.fill(0);
-      state.keys.K_data && state.keys.K_data.fill(0);
-      state.keys.K_c2u && state.keys.K_c2u.fill(0);
-    }
+    // C5: zero-fill EVERY key buffer (kek, aes1, K_data, K_c2u); drop AUTH_UI
+    S.zeroKeys(state.keys);
     state.keys = null; state.rows = []; state.events = []; state.cfg = null;
+    state.ringing.clear();
     clearTimeout(state.pingTimer); clearTimeout(state.backoffTimer); clearInterval(state.statusTimer);
     if (state.ws) { try { state.ws.close(); } catch (_) {} }
     state.ws = null; state.wsOpen = false;
     $('password').value = '';
+    closeAlarmEditor();
     show($('app'), false); show($('gate'), true);
     setConn($('gate-conn'), '', '');
     $('gate-conn').hidden = true;
+    $('invite-hint').textContent = 'paste or load the invite JSON';
+    show($('ring-banner'), false);
   }
 
-  // gate interactions
+  // -------- gate interactions --------
   function refreshPwCount() {
     const n = $('password').value.length;
     const el = $('pw-count');
     el.textContent = n + ' chars — ' + (n >= 40 ? 'ok (≥ 40)' : 'need ≥ 40');
     el.className = n >= 40 ? 'muted good' : 'muted';
-    $('unlock-btn').disabled = !(n >= 40 && normBase($('server-url').value));
+    refreshGateState();
   }
+  function refreshGateState() {
+    // live-parse the invite to enable/disable the password field + unlock btn
+    let invite = null, inviteErr = null;
+    const txt = $('invite-json').value.trim();
+    if (txt) {
+      try { invite = S.parseInvite(txt); } catch (e) { inviteErr = e.message || String(e); }
+    }
+    const hint = $('invite-hint');
+    if (inviteErr) hint.textContent = 'invite: ' + inviteErr;
+    else if (invite && invite.passwordless) hint.textContent = 'passwordless invite · ep ' + invite.ep + ' — no password needed';
+    else if (invite) hint.textContent = 'invite ok · ep ' + invite.ep + ' · argon2id (password path)';
+    else hint.textContent = 'paste or load the invite JSON';
+    const pwOk = invite && invite.passwordless ? true : $('password').value.length >= 40;
+    $('unlock-btn').disabled = !(pwOk && invite && normBase($('server-url').value));
+  }
+  $('invite-json').addEventListener('input', refreshGateState);
+  $('invite-file').addEventListener('change', async () => {
+    const f = $('invite-file').files && $('invite-file').files[0];
+    if (!f) return;
+    try {
+      $('invite-json').value = await f.text();
+      refreshGateState();
+    } catch (_) { setErr($('gate-error'), 'could not read the invite file'); }
+  });
   $('password').addEventListener('input', refreshPwCount);
-  $('server-url').addEventListener('input', refreshPwCount);
-  $('unlock-btn').addEventListener('click', () => unlock2().catch((e) => restoreUnlock(e.message || String(e))));
+  $('server-url').addEventListener('input', refreshGateState);
+  $('unlock-btn').addEventListener('click', () => unlock().catch((e) => restoreUnlock(e.message || String(e))));
   $('password').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !$('unlock-btn').disabled) $('unlock-btn').click(); });
   $('lock-btn').addEventListener('click', lock);
   $('reload-btn').addEventListener('click', async () => {
-    // §8.2: refetch /config at sync-session start -> check ep moved
+    // §8.2: refetch /config at sync-session start -> check ep moved (§9a R3:
+    // keep the cache; a moved ep needs a re-unlock before any write)
     try {
-      const r = await api('/config');
-      if (r.ok) {
-        const cfg = await r.json();
+      const r = await apiGet('/config');
+      if (r.status === 200) {
+        const cfg = r.body;
+        const shapeErr = checkConfigShape(cfg);
+        if (shapeErr) { setErr($('app-error'), shapeErr); return; }
         if (cfg.ep !== state.lastConfigEp) {
-          setErr($('app-error'), 'config ep moved ' + state.lastConfigEp + ' -> ' + cfg.ep + ' — re-unlock required (§15 Type B)');
+          setErr($('app-error'), 'config ep moved ' + state.lastConfigEp + ' -> ' + cfg.ep + ' — re-unlock required before writing (§15 Type B); cached rows still render (§9a R3)');
           $('ep-line').textContent = 'ep ' + cfg.ep + ' (moved!)';
           return;
         }
+        state.cfg = cfg;
       }
     } catch (_) {}
     setErr($('app-error'), null);
     await loadRows();
+  });
+
+  // -------- alarm editor interactions --------
+  $('alarm-new-btn').addEventListener('click', () => openAlarmEditor(null));
+  $('al-kind').addEventListener('change', syncEditorFields);
+  $('al-save').addEventListener('click', () => saveAlarm().catch((e) => setErr($('al-editor-error'), e.message || String(e))));
+  $('al-cancel').addEventListener('click', closeAlarmEditor);
+
+  // -------- todo editor interactions --------
+  $('todo-add-btn').addEventListener('click', () => addTodo().catch(() => {}));
+  $('todo-text').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('todo-add-btn').click(); });
+
+  // -------- delegated card + banner actions --------
+  document.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-act]');
+    if (!btn || state.locked) return;
+    const id = btn.dataset.id;
+    switch (btn.dataset.act) {
+      case 'alarm-edit': {
+        const row = state.rows.find((r) => r.id === id);
+        if (row) openAlarmEditor(row);
+        break;
+      }
+      case 'alarm-del': deleteAlarm(id).catch(() => {}); break;
+      case 'todo-toggle': toggleTodo(id).catch(() => {}); break;
+      case 'todo-del': deleteTodo(id).catch(() => {}); break;
+      case 'prove-exit': proveExit(id).catch(() => {}); break;
+    }
+  });
+
+  // -------- TZ setting (§10 home timezone) --------
+  $('tz-input').addEventListener('change', () => {
+    const tz = $('tz-input').value.trim();
+    if (!validTz(tz)) {
+      setErr($('app-error'), 'invalid timezone "' + tz + '" — keeping ' + state.tz);
+      $('tz-input').value = state.tz;
+      return;
+    }
+    setErr($('app-error'), null);
+    saveTz(tz);
+    $('ep-line').textContent = 'ep ' + (state.cfg ? state.cfg.ep : '—') + ' · kdf argon2id · tz ' + state.tz;
   });
 
   // tabs
@@ -530,5 +843,6 @@
 
   // init
   loadBase();
+  loadTz();
   refreshPwCount();
 })();
