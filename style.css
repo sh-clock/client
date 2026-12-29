@@ -45,6 +45,13 @@ html, body {
 
 body { display: flex; flex-direction: column; }
 
+/* The hidden attribute must always win: .screen/.editor/.conn-pill
+ * and other classes below set display:flex/grid, which overrides the
+ * UA's [hidden]{display:none} and left the unlock gate stacked above
+ * the always-visible app (found live by the interactive browser test,
+ * session 50 — the app rendered under the gate before any unlock). */
+[hidden] { display: none !important; }
+
 .screen {
   width: 100%;
   max-width: 640px;              /* phone-first; comfortable on desktop */
