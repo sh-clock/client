@@ -501,8 +501,17 @@
     }
     let total = 0, html = '';
     const todayIso = iso(today);
+    /* §12 shape gate (S51 audit XSS fix): hh/mm/priority are
+     * attacker-influenceable payload fields (any K_data holder writes
+     * buckets) and were interpolated into innerHTML raw. The alarm
+     * renderer validates via validateAlarm; the calendar renderer now
+     * drops malformed events the same way — numbers stay numbers. */
+    const calEvOk = (ev) => Number.isInteger(ev.hh) && ev.hh >= 0 && ev.hh <= 23 &&
+      Number.isInteger(ev.mm) && ev.mm >= 0 && ev.mm <= 59 &&
+      (ev.priority === undefined || (Number.isInteger(ev.priority) && ev.priority >= 0 && ev.priority <= 255)) &&
+      typeof ev.title === 'string';
     for (const day of wanted) {
-      const evs = (byDay.get(day) || []).sort((a, b) => (a.hh - b.hh) || (a.mm - b.mm) || ((a.priority || 0) - (b.priority || 0)));
+      const evs = (byDay.get(day) || []).filter(calEvOk).sort((a, b) => (a.hh - b.hh) || (a.mm - b.mm) || ((a.priority || 0) - (b.priority || 0)));
       if (!evs.length) continue;
       total += evs.length;
       html += '<div class="day-group"><div class="day-label' + (day === todayIso ? ' today' : '') + '">' +
