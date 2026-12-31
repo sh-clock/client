@@ -499,7 +499,7 @@
         byDay.set(ev.date, (byDay.get(ev.date) || []).concat([ev]));
       }
     }
-    let total = 0, html = '';
+    let total = 0, html = '', dropped = 0;
     const todayIso = iso(today);
     /* §12 shape gate (S51 audit XSS fix): hh/mm/priority are
      * attacker-influenceable payload fields (any K_data holder writes
@@ -511,7 +511,9 @@
       (ev.priority === undefined || (Number.isInteger(ev.priority) && ev.priority >= 0 && ev.priority <= 255)) &&
       typeof ev.title === 'string';
     for (const day of wanted) {
-      const evs = (byDay.get(day) || []).filter(calEvOk).sort((a, b) => (a.hh - b.hh) || (a.mm - b.mm) || ((a.priority || 0) - (b.priority || 0)));
+      const all = byDay.get(day) || [];
+      dropped += all.length - all.filter(calEvOk).length;
+      const evs = all.filter(calEvOk).sort((a, b) => (a.hh - b.hh) || (a.mm - b.mm) || ((a.priority || 0) - (b.priority || 0)));
       if (!evs.length) continue;
       total += evs.length;
       html += '<div class="day-group"><div class="day-label' + (day === todayIso ? ' today' : '') + '">' +
@@ -522,7 +524,7 @@
           '<span class="meta">' + esc(String(ev.id || '').split(':')[0] === 'd' ? 'DAVx' : 'trudido') + '</span></div>').join('') +
         '</div>';
     }
-    $('count-calendar').textContent = total;
+    $('count-calendar').textContent = total + (dropped ? ' (+' + dropped + ' bad)' : '');
     if (!total) { host.innerHTML = '<div class="empty">no events in today+7d window</div>'; return; }
     host.innerHTML = html;
   }
