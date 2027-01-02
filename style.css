@@ -158,18 +158,6 @@ body { display: flex; flex-direction: column; }
 
 #pw-count.good { color: var(--ok); }
 
-.testpw {
-  font-family: var(--mono);
-  font-size: 0.68rem;
-  background: var(--surface-2);
-  padding: 0.15rem 0.4rem;
-  border-radius: var(--radius-s);
-  color: var(--fg-muted);
-  word-break: break-all;
-  user-select: all;
-  display: inline-block;
-  margin-top: 0.2rem;
-}
 
 /* ---------- buttons ---------- */
 .btn {

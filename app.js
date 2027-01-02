@@ -158,6 +158,7 @@
     if (r.status !== 200) throw new Error('could not refetch /config after stale_epoch (HTTP ' + r.status + ')');
     const shapeErr = checkConfigShape(r.body);
     if (shapeErr) throw new Error(shapeErr);
+    if (!state.keys) return null; // locked mid-refetch -> re-unlock
     if (r.body.ep === state.keys.ep) return null; // race, not an epoch move -> surface
     if (!state.keys.kek) return null; // passwordless invite client: cannot re-derive -> re-unlock
     let aes1;
@@ -179,14 +180,17 @@
 
   // §9 write through lib/sync.js with this app's transport injected.
   async function doWriteRow(id, cachedVer, cachedPayload, intent) {
+    if (!state.keys) throw new Error('locked'); // a lock() raced the call
+    // kData is a COPY: lock() zero-fills the original array in place, and a
+    // write resuming from a 429 backoff must not encrypt under zeroed keys.
     const r = await S.writeRow({
-      id, ep: state.keys.ep, kData: state.keys.K_data,
+      id, ep: state.keys.ep, kData: state.keys.K_data.slice(),
       cachedVer, cachedPayload, intent,
       put: (b) => apiPut(id, b),
       refetchKeys: refetchKeysAfterEpochMove,
     });
-    if (r.ep !== state.keys.ep) state.keys.ep = r.ep;
-    if (r.kData && r.kData !== state.keys.K_data) state.keys.K_data = r.kData;
+    if (state.keys && r.ep !== state.keys.ep) state.keys.ep = r.ep;
+    if (state.keys && r.kData && r.kData !== state.keys.K_data) state.keys.K_data = r.kData;
     return r;
   }
   async function doDeleteRow(id, ver) {
@@ -652,7 +656,9 @@
     state.ws = ws;
 
     ws.binaryType = 'arraybuffer';
+    const gen = ++state.wsGen; // stale events from superseded sockets are ignored
     ws.onopen = async () => {
+      if (gen !== state.wsGen) { try { ws.close(); } catch (_) {} return; }
       state.wsOpen = true;
       state.wsAttempt = 0;
       clearTimeout(state.backoffTimer);
@@ -660,9 +666,14 @@
       $('ws-line').textContent = 'ws open';
       await sendStatus(null);
       schedulePing();
+      clearInterval(state.statusTimer); // a prior socket's interval may still be live
       state.statusTimer = setInterval(() => sendStatus(null).catch(() => {}), 60000);
     };
     ws.onmessage = async (ev) => {
+      if (typeof ev.data === 'string') {
+        if (ev.data === 'pong') clearTimeout(state.pongTimer); // liveness probe reply
+        return;
+      }
       if (!(ev.data instanceof ArrayBuffer)) return; // binary frames only (§10)
       try {
         const parsed = await C.parseWsFrame(state.keys.K_c2u, new Uint8Array(ev.data));
@@ -678,9 +689,11 @@
       }
     };
     ws.onclose = () => {
+      if (gen !== state.wsGen) return; // superseded: leave the successor's state alone
       state.wsOpen = false;
       clearInterval(state.statusTimer);
       clearTimeout(state.pingTimer);
+      clearTimeout(state.pongTimer);
       setConn($('conn'), 'warn', 'down');
       $('ws-line').textContent = 'ws closed';
       if (!state.locked) scheduleReconnect();
@@ -713,8 +726,25 @@
     const ms = C.pingIntervalMs(); // 300s ± 60s jitter (§10)
     state.pingTimer = setTimeout(() => {
       sendStatus(null).catch(() => {});
+      livenessProbe();
       if (state.wsOpen) schedulePing();
     }, ms);
+  }
+
+  // Half-open sockets (dead TCP, no FIN) never fire onclose and send()
+  // silently "succeeds". The DO runtime auto-answers a text "ping" with
+  // "pong" — if nothing comes back in 20s the socket is dead: force-close
+  // (onclose -> reconnect).
+  function livenessProbe() {
+    const ws = state.ws;
+    if (!ws || ws.readyState !== 1) return;
+    try { ws.send('ping'); } catch (_) { return; }
+    clearTimeout(state.pongTimer);
+    state.pongTimer = setTimeout(() => {
+      if (state.ws === ws && ws.readyState === 1) {
+        try { ws.close(); } catch (_) {}
+      }
+    }, 20000);
   }
 
   function scheduleReconnect() {
@@ -729,11 +759,12 @@
   // =================== lock / ui events ===================
   function lock() {
     state.locked = true;
+    state.wsGen++; // in-flight socket events are now stale
     // C5: zero-fill EVERY key buffer (kek, aes1, K_data, K_c2u); drop AUTH_UI
     S.zeroKeys(state.keys);
     state.keys = null; state.rows = []; state.events = []; state.cfg = null;
     state.ringing.clear();
-    clearTimeout(state.pingTimer); clearTimeout(state.backoffTimer); clearInterval(state.statusTimer);
+    clearTimeout(state.pingTimer); clearTimeout(state.backoffTimer); clearInterval(state.statusTimer); clearTimeout(state.pongTimer);
     if (state.ws) { try { state.ws.close(); } catch (_) {} }
     state.ws = null; state.wsOpen = false;
     $('password').value = '';

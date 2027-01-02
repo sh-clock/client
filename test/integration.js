@@ -396,6 +396,32 @@ async function main() {
   ok(dec2.payload.label === 'my-edit' && dec2.payload.require_exit === true && dec2.payload.hh === 7,
     'rebase merged: user intent applied onto the OTHER writer\'s base (hh kept, label edited)');
 
+  console.log('I6b §9 equal-ver disambiguation (another writer at the SAME ver)');
+  const eqId = 'alm:' + crypto.randomUUID();
+  await (async () => { // another writer's row already sits at ver 5 while our cache says 4
+    const env = await C.encryptRow(fx.subs.K_data, eqId, 5, fx.ep, { kind: 'weekly', days: 1, hh: 7, mm: 0, label: 'twin', enabled: true, require_exit: false });
+    fx.rows.set(eqId, env); fx.maxver.set(eqId, 5);
+  })();
+  let eqPuts = 0;
+  const r2b = await S.writeRow({
+    id: eqId, ep: fx.ep, kData: keys.K_data,
+    cachedVer: 4, cachedPayload: { kind: 'weekly', days: 1, hh: 7, mm: 0, label: 'twin', enabled: true, require_exit: false },
+    intent: (base2) => ({ ...base2, label: 'my-twin-edit' }),
+    put: async (b) => { eqPuts++; return cl.put(eqId, b); },
+  });
+  ok(r2b.ok && r2b.ver === 6, 'equal-ver FOREIGN envelope -> rebase-live (not "stored"), retried at ver 6');
+  const dec2b = await C.decryptRow(keys.K_data, fx.rows.get(eqId));
+  ok(dec2b.payload.label === 'my-twin-edit' && dec2b.payload.hh === 7,
+    'intent re-applied onto the equal-ver winner\'s base');
+  ok(eqPuts === 2, 'exactly two PUTs (the raced one + the ver+1 retry)');
+  // 200 at the submitted ver with NO envelope shape -> bad_response (strict)
+  await throwsCode(() => S.writeRow({
+    id: eqId, ep: fx.ep, kData: keys.K_data, cachedVer: 5,
+    cachedPayload: { kind: 'weekly', days: 1, hh: 7, mm: 0, label: 'x', enabled: true, require_exit: false },
+    intent: (base2) => base2,
+    put: async () => ({ status: 200, body: { ver: 6, weird: true } }), // ver matches, no nonce/ct
+  }), 'bad_response', 'equal-ver body without an envelope -> bad_response');
+
   console.log('I7  §9 PUT rebase onto a DELETED row (maxver floor)');
   const goneId = 'alm:' + crypto.randomUUID();
   await (async () => {
