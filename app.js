@@ -44,7 +44,9 @@
     ws: null,
     wsAttempt: 0,
     wsOpen: false,
+    wsGen: 0,           // socket generation: ++undefined is NaN, and NaN !== NaN
     pingTimer: null,
+    pongTimer: null,
     backoffTimer: null,
     statusTimer: null,
     lastConfigEp: null,

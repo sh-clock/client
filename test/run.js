@@ -35,6 +35,7 @@
 
 const path = require('path');
 const nodeCrypto = require('node:crypto');
+const fs = require('node:fs');
 const C = require(path.join(__dirname, '..', 'lib', 'crypto.js'));
 
 let passed = 0, failed = 0;
@@ -339,6 +340,19 @@ async function testOcc() {
   const ref = nodeCrypto.createHmac('sha256', Buffer.from(K_c2u))
     .update('occ:' + alm + ':2026-12-27').digest().subarray(0, 8).toString('hex');
   eqStr(d1, ref, 'occ equals HMAC-SHA256(K_c2u, "occ:"+alm+":"+date)[0:8] hex');
+}
+
+async function testAppStateInit() {
+  console.log('T-app app.js state-literal completeness (WS lifecycle)');
+  const appSrc = fs.readFileSync(path.join(__dirname, '..', 'app.js'), 'utf8');
+  // every field the WS lifecycle reads/writes as state.<name> must be in the
+  // initializer: ++undefined is NaN and NaN !== NaN silently killed every
+  // socket (the wsGen regression, caught live in the browser).
+  const init = appSrc.match(/const state = \{([\s\S]*?)\n  \};/);
+  ok(!!init, 'state literal found');
+  for (const f of ['ws', 'wsAttempt', 'wsOpen', 'wsGen', 'pingTimer', 'pongTimer', 'backoffTimer', 'statusTimer']) {
+    ok(new RegExp('(^|\\n)\\s*' + f + ':').test(init[1]), 'state.' + f + ' is initialized');
+  }
 }
 
 async function testJitter() {
@@ -648,6 +662,7 @@ async function testRetryAndHttp() {
   await testWsFrames();
   await testOcc();
   await testJitter();
+  await testAppStateInit();
   await testBearerHex();
   await testInviteParse();
   await testInviteUnlock();
