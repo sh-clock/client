@@ -768,6 +768,8 @@
     if (state.ws) { try { state.ws.close(); } catch (_) {} }
     state.ws = null; state.wsOpen = false;
     $('password').value = '';
+    $('unlock-btn').textContent = 'Unlock'; // a successful unlock leaves it at "deriving…"
+    $('unlock-btn').disabled = true;
     closeAlarmEditor();
     show($('app'), false); show($('gate'), true);
     setConn($('gate-conn'), '', '');
