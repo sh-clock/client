@@ -191,8 +191,12 @@
       put: (b) => apiPut(id, b),
       refetchKeys: refetchKeysAfterEpochMove,
     });
-    if (state.keys && r.ep !== state.keys.ep) state.keys.ep = r.ep;
-    if (state.keys && r.kData && r.kData !== state.keys.K_data) state.keys.K_data = r.kData;
+    if (state.keys) {
+      if (r.ep !== state.keys.ep) state.keys.ep = r.ep;
+      if (r.kData && r.kData !== state.keys.K_data) state.keys.K_data = r.kData;
+    } else if (r.kData) {
+      r.kData.fill(0); // locked mid-write: don't leave the copy hot in the closure
+    }
     return r;
   }
   async function doDeleteRow(id, ver) {
