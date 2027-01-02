@@ -19,18 +19,12 @@
 
     <div class="gate-card surface">
       <h1>Unlock</h1>
-      <p class="muted" id="gate-sub">
-        Credentials arrive out of channel via an <em>invite</em> (§8.6): paste
-        it or load the <code>.json</code> file from the CLI / clock pairing
-        screen. Keys are derived in your browser; nothing is ever sent to the
-        server except the bearer.
-      </p>
 
       <label class="field">
         <span>Server</span>
         <input id="server-url" type="url" inputmode="url" autocomplete="off"
                spellcheck="false" placeholder="https://your-clock-worker.example.workers.dev">
-        <small class="muted">Worker base URL — not a secret (§4 bearer is what authenticates).</small>
+        <small class="muted">Worker base URL (§4).</small>
       </label>
 
       <label class="field">
@@ -58,7 +52,7 @@
       <button id="unlock-btn" class="btn filled" disabled>Unlock</button>
       <div id="gate-error" class="error" hidden></div>
       <p class="muted tiny">
-        Test gate for the public demo (README):
+        Demo test password (README):
         <code class="testpw" id="test-pw">TEST-PASSWORD-clock-v5-client-0123456789-abcdefghij</code>
       </p>
     </div>
@@ -94,7 +88,7 @@
             <button class="btn text" id="alarm-new-btn">＋ new</button>
           </span>
         </div>
-        <p class="muted small">§11 rows · weekly/once, 05:00 floor, cap 12 (oldest disabled evicted).</p>
+        <p class="muted small">§11 rows · cap 12.</p>
 
         <div id="alarm-editor" class="editor surface" hidden>
           <div class="editor-grid">
@@ -141,8 +135,7 @@
         <div class="view-head">
           <h2>Calendar <span class="count" id="count-calendar"></span></h2>
         </div>
-        <p class="muted small">§12 rows · today + next 7 days of bucket events. Read-only here: the web
-          client owns no entry prefix — <code>d:</code> is DAVx5, <code>t:</code> is trudido.</p>
+        <p class="muted small">§12 rows · read-only (d: DAVx5 · t: trudido).</p>
         <div id="calendar-list" class="list"></div>
       </div>
 
@@ -150,7 +143,7 @@
         <div class="view-head">
           <h2>Todos <span class="count" id="count-todos"></span></h2>
         </div>
-        <p class="muted small">§13 rows · open + done within 7 days (working set; older done rolls off).</p>
+        <p class="muted small">§13 rows · 7-day working set.</p>
         <div class="editor surface" id="todo-add">
           <div class="row-spread">
             <input id="todo-text" type="text" maxlength="500" placeholder="new todo…">
@@ -169,7 +162,7 @@
         <div class="view-head">
           <h2>Event log <span class="count" id="count-events"></span></h2>
         </div>
-        <p class="muted small">§10 WS radar · ring / silenced / snoozed / exit_proof + status.</p>
+        <p class="muted small">§10 WS radar · ring / silenced / snoozed / exit_proof.</p>
         <div id="ring-banner" hidden></div>
         <div id="events-list" class="list"></div>
       </div>
@@ -179,7 +172,7 @@
           <h2>Raw rows</h2>
           <button class="btn text" id="raw-copy">copy</button>
         </div>
-        <p class="muted small">Decrypted envelopes (§6) — what the server stores is the ct column only.</p>
+        <p class="muted small">Decrypted envelopes (§6).</p>
         <pre id="raw-json" class="raw"></pre>
       </div>
     </main>
@@ -189,7 +182,7 @@
       <div id="ep-line">ep —</div>
       <div class="row-spread foot-wide">
         <label class="row tiny">home TZ
-          <input id="tz-input" type="text" size="16" spellcheck="false" title="Home timezone for §10 exit proofs (default from this browser)">
+          <input id="tz-input" type="text" size="16" spellcheck="false" title="Home timezone (§10 exit proofs)">
         </label>
         <span id="ws-line">ws —</span>
       </div>

@@ -201,7 +201,7 @@
 
     const inviteText = $('invite-json').value.trim();
     if (!inviteText) {
-      setErr($('gate-error'), 'Paste the invite JSON (or load the .json file) — §8.6. It comes from the CLI or the clock\'s pairing screen.');
+      setErr($('gate-error'), 'Paste the invite JSON (or load the .json file) — §8.6.');
       return;
     }
     let invite;
@@ -218,7 +218,7 @@
     saveBase();
 
     $('unlock-btn').disabled = true;
-    $('unlock-btn').textContent = invite.passwordless ? 'deriving subkeys…' : 'deriving… argon2id 64 MiB, hold on';
+    $('unlock-btn').textContent = invite.passwordless ? 'deriving subkeys…' : 'deriving… argon2id 64 MiB';
     setConn($('gate-conn'), 'warn', 'deriving');
     show($('gate-conn'), true);
 
@@ -261,7 +261,7 @@
     // §8.6: the invite is destroyed after first unlock — wipe every copy.
     $('invite-json').value = '';
     $('invite-file').value = '';
-    $('invite-hint').textContent = 'invite consumed (destroyed — it is never stored)';
+    $('invite-hint').textContent = 'invite consumed (destroyed)';
 
     show($('gate'), false);
     show($('app'), true);
@@ -555,7 +555,7 @@
     $('count-events').textContent = state.events.length;
     $('events-list').innerHTML = state.events.length
       ? state.events.slice(0, 100).map((e) => evLine(e)).join('')
-      : '<div class="empty">no ws events yet — connect above</div>';
+      : '<div class="empty">no ws events yet</div>';
   }
 
   function evLine(e) {
@@ -762,8 +762,8 @@
     }
     const hint = $('invite-hint');
     if (inviteErr) hint.textContent = 'invite: ' + inviteErr;
-    else if (invite && invite.passwordless) hint.textContent = 'passwordless invite · ep ' + invite.ep + ' — no password needed';
-    else if (invite) hint.textContent = 'invite ok · ep ' + invite.ep + ' · argon2id (password path)';
+    else if (invite && invite.passwordless) hint.textContent = 'passwordless invite · ep ' + invite.ep;
+    else if (invite) hint.textContent = 'invite ok · ep ' + invite.ep;
     else hint.textContent = 'paste or load the invite JSON';
     const pwOk = invite && invite.passwordless ? true : $('password').value.length >= 40;
     $('unlock-btn').disabled = !(pwOk && invite && normBase($('server-url').value));
@@ -792,7 +792,7 @@
         const shapeErr = checkConfigShape(cfg);
         if (shapeErr) { setErr($('app-error'), shapeErr); return; }
         if (cfg.ep !== state.lastConfigEp) {
-          setErr($('app-error'), 'config ep moved ' + state.lastConfigEp + ' -> ' + cfg.ep + ' — re-unlock required before writing (§15 Type B); cached rows still render (§9a R3)');
+          setErr($('app-error'), 'config ep moved ' + state.lastConfigEp + ' -> ' + cfg.ep + ' — re-unlock required before writing (§15)');
           $('ep-line').textContent = 'ep ' + cfg.ep + ' (moved!)';
           return;
         }
